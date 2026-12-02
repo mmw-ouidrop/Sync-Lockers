@@ -103,13 +103,18 @@
                 else if (d && d.lockerNumber) items.push(d);
             });
             const machines = new Set();
+            const entries = [], customers = new Set();
             const map = {}, lockerWide = {};
             let total = 0;
             docs.forEach((d) => { if (d && d.total > total) total = d.total; });
+            const str = (v) => (v == null ? '' : String(v).trim());
             items.forEach((it) => {
-                if (!it || it.lockerNumber == null || it.lockerNumber === '') return;
+                if (!it || typeof it !== 'object') return;
                 machines.add(String(it.machineId));
                 if (machineId !== '' && String(it.machineId) !== String(machineId)) return;
+                if (it.customer) customers.add(String(it.customer));
+                entries.push({ uid: str(it.id), ln: str(it.lockerNumber), state: str(it.state), size: str(it.size), type: str(it.type), rack: str(it.rack) });
+                if (it.lockerNumber == null || it.lockerNumber === '') return;
                 const id = parseInt(it.lockerNumber, 10);
                 if (isNaN(id)) return;
                 // 4 chiffres = casier + sous-casier ; 1 à 3 chiffres = casier entier
@@ -125,7 +130,7 @@
                     expired: !!it.expired
                 };
             });
-            return { map, locker: lockerWide, count: Object.keys(map).length + Object.keys(lockerWide).length, machines: [...machines].sort(), pages: docs.length, partial: total > items.length ? { got: items.length, total } : null };
+            return { entries, customers: [...customers], map, locker: lockerWide, count: Object.keys(map).length + Object.keys(lockerWide).length, machines: [...machines].sort(), pages: docs.length, partial: total > items.length ? { got: items.length, total } : null };
         }
 
         function splitCsvLine(line) {
@@ -146,6 +151,7 @@
 
         function parseNotion(text) {
             const sub = {}, locker = {}, rack = {};
+            const entries = [];
             let count = 0, skipped = 0;
             const lines = (text || '').replace(/^﻿/, '').split(/\r?\n/);
             const first = (lines[0] || '').trim().toLowerCase();
@@ -155,6 +161,7 @@
                 const cols = splitCsvLine(line);
                 const name = (cols[0] || '').trim();
                 const state = (cols[cols.length - 1] || '').toUpperCase().replace(/\s/g, '');
+                entries.push({ name, state: (cols[cols.length - 1] || '').trim(), cols: cols.length });
                 let m;
                 if ((m = name.match(/^casier\s*(\d+)\s*(.*)$/i))) {
                     // "xxxa" (4 chiffres) ou "xxx - a [et b]" => sous-casiers ; "xxx" seul => casier entier condamné
@@ -170,18 +177,25 @@
                     count++;
                 } else skipped++;
             });
-            return { sub, locker, rack, count, skipped };
+            return { sub, locker, rack, count, skipped, entries };
         }
 
         function parsePlc(text) {
             const tmp = {}, numSub = {}, rackDigits = {}, date = {};
+            const info = {};
+            const inf = (l) => (info[l] = info[l] || { numSub: 0, size: '', area: '', rack: '', lines: 0, columns: 0, states: {} });
             (text || '').split(/\r?\n/).forEach((line) => {
                 let m;
                 if (line.indexOf('bkLocker[') >= 0) {
                     if ((m = line.match(/bkLocker\[(\d+)\]\.State_SUB\[(\d+)\];'([^']*)'/))) {
                         const l = +m[1], s = +m[2];
+                        inf(l).states[s] = m[3].trim().toLowerCase();
                         if (s <= 9) (tmp[l] = tmp[l] || {})[s] = m[3].trim().toLowerCase();
-                    } else if ((m = line.match(/bkLocker\[(\d+)\]\.NumSub;(\d+)/))) numSub[+m[1]] = +m[2];
+                    } else if ((m = line.match(/bkLocker\[(\d+)\]\.NumSub;(\d+)/))) { numSub[+m[1]] = +m[2]; inf(+m[1]).numSub = +m[2]; }
+                    else if ((m = line.match(/bkLocker\[(\d+)\]\.Size;'([^']*)'/))) inf(+m[1]).size = m[2].trim();
+                    else if ((m = line.match(/bkLocker\[(\d+)\]\.Area;'([^']*)'/))) inf(+m[1]).area = m[2].trim().toUpperCase();
+                    else if ((m = line.match(/bkLocker\[(\d+)\]\.Lines;(\d+)/))) inf(+m[1]).lines = +m[2];
+                    else if ((m = line.match(/bkLocker\[(\d+)\]\.Columns;(\d+)/))) inf(+m[1]).columns = +m[2];
                     else if ((m = line.match(/bkLocker\[(\d+)\]\.Rack\[(\d+)\];(\d+)/))) (rackDigits[+m[1]] = rackDigits[+m[1]] || [])[+m[2]] = m[3];
                 } else if ((m = line.match(/bkDate\.w(Year|Month|Day|Hour|Minute);(\d+)/))) date[m[1]] = +m[2];
             });
@@ -194,10 +208,11 @@
                 });
                 const rk = rackDigits[l] ? rackDigits[l].join('') : '';
                 if (rk && !/^0+$/.test(rk)) rack[l] = rk;
+                if (info[l]) info[l].rack = rk && !/^0+$/.test(rk) ? rk : '';
             });
             const p2 = (v) => String(v).padStart(2, '0');
             const exportDate = date.Year ? `${p2(date.Day)}/${p2(date.Month)}/${date.Year} ${p2(date.Hour || 0)}:${p2(date.Minute || 0)}` : '';
-            return { map, rack, count: Object.keys(map).length, lockers: Object.keys(tmp).length, exportDate };
+            return { map, rack, info, count: Object.keys(map).length, lockers: Object.keys(tmp).length, exportDate };
         }
 
         // Anomalie <=> au moins un système critique ET au moins un système non aligné (état non critique ou casier introuvable)
@@ -270,7 +285,7 @@
                 let l = parseInt(m[1], 10);
                 let subs = (m[2].match(/\d+/g) || []).map(Number);
                 if (m[1].length >= 4 && subs.length === 0) { subs = [l % 10]; l = Math.floor(l / 10); }
-                return subs.length ? { type: 'sub', l, ids: subs.map((x) => l * 10 + x) } : { type: 'locker', l, ids: [] };
+                return subs.length ? { type: 'sub', l, subs, first: m[1], rest: m[2], ids: subs.map((x) => l * 10 + x) } : { type: 'locker', l, subs: [], first: m[1], rest: m[2], ids: [] };
             }
             if ((m = n.match(/^rack\s*(\S+)/i))) return { type: 'rack', rack: m[1].toUpperCase(), ids: [] };
             return { type: 'other', ids: [] };
@@ -281,6 +296,154 @@
             return ['Name,🤖 Site,État', ...pages.map((p) => [q(p.name), q(site || ''), q(p.state)].join(','))].join('\n');
         }
         const hashStr = (str) => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
+
+        // ---- Audit : incohérences de format / de structure (hors pannes et occupation)
+        function audit(web, plc, notion) {
+            const out = [];
+            const add = (sev, src, ref, title, detail) => out.push({ sev, src, ref, title, detail: detail || '' });
+            const WS = ['free', 'dirty', 'lock'], WT = ['dry', 'fresh', 'freeze'], PS = ['b2', 'cv', 'ko'];
+            const TYPE_MAP = { dry: 'HT', fresh: 'MT', freeze: 'LT' };
+            const sz = (v) => { const m = /^L(\d+)-(\d+)$/i.exec(String(v || '').trim()); return m ? { a: +m[1], b: +m[2], n: m[1] * m[2] } : null; };
+            const pad4 = (n) => String(n).padStart(4, '0');
+            const webLoaded = web.entries.length > 0;
+            const plcInfo = plc.info || {};
+            const plcLoaded = Object.keys(plcInfo).length > 0;
+            const notionLoaded = notion.entries.length > 0;
+
+            // ===== WEB =====
+            const byLocker = {}, seen = {}, webMissing = {};
+            if (webLoaded) {
+                if (web.customers.length > 1) add('alerte', 'WEB', 'Export', 'Plusieurs sites mélangés', web.customers.join(', '));
+                if (web.partial) add('alerte', 'WEB', 'Export', 'Export partiel', `${web.partial.got}/${web.partial.total} casiers : le contrôle des sous-casiers manquants est désactivé`);
+                web.entries.forEach((e) => {
+                    const okLn = /^\d{4}$/.test(e.ln);
+                    const ref = e.ln ? '#' + e.ln : `entrée ${e.uid.slice(0, 8) || '?'}`;
+                    const z = sz(e.size);
+                    if (!e.ln) add('erreur', 'WEB', ref, 'lockerNumber manquant', 'aucun numéro de casier');
+                    else if (!okLn) add('erreur', 'WEB', ref, 'Format lockerNumber', `« ${e.ln} » : 4 chiffres attendus (abc = casier, d = sous-casier)`);
+                    if (!WS.includes(e.state)) add('erreur', 'WEB', ref, 'État inconnu', e.state === '' ? 'état vide' : `« ${e.state} » (attendu : free, dirty, lock)`);
+                    if (!z) add('erreur', 'WEB', ref, 'Format size', e.size === '' ? 'size vide' : `« ${e.size} » (attendu : La-b)`);
+                    if (!WT.includes(e.type)) add('erreur', 'WEB', ref, 'Type inconnu', e.type === '' ? 'type vide' : `« ${e.type} » (attendu : dry, fresh, freeze)`);
+                    if (!e.rack) add('alerte', 'WEB', ref, 'Rack manquant', '');
+                    else if (!/^[0-9A-Za-z]{4}$/.test(e.rack)) add('alerte', 'WEB', ref, 'Format rack', `« ${e.rack} » (4 caractères attendus)`);
+                    if (okLn) {
+                        const id = +e.ln, l = Math.floor(id / 10), d = id % 10;
+                        (seen[id] = seen[id] || []).push(e);
+                        (byLocker[l] = byLocker[l] || []).push({ e, d, z });
+                        if (z && d >= z.n) add('erreur', 'WEB', ref, 'Sous-casier hors taille', `porte ${d} alors que size ${e.size} = ${z.n} porte(s) (0 à ${z.n - 1})`);
+                    }
+                });
+                Object.keys(seen).forEach((id) => { if (seen[id].length > 1) add('erreur', 'WEB', '#' + pad4(id), 'Doublon lockerNumber', `${seen[id].length} entrées`); });
+                Object.keys(byLocker).forEach((l) => {
+                    const g = byLocker[l], ref = `Casier ${l}`;
+                    const uniq = (f) => [...new Set(g.map(f))];
+                    const sizes = uniq((x) => x.e.size), types = uniq((x) => x.e.type), racks = uniq((x) => x.e.rack);
+                    if (sizes.length > 1) add('erreur', 'WEB', ref, 'Tailles différentes dans un même casier', sizes.map((v) => `« ${v} »`).join(' / '));
+                    if (types.length > 1) add('erreur', 'WEB', ref, 'Types différents dans un même casier', types.map((v) => `« ${v} »`).join(' / '));
+                    if (racks.length > 1) add('alerte', 'WEB', ref, 'Racks différents dans un même casier', racks.map((v) => `« ${v} »`).join(' / '));
+                    const z = sizes.length === 1 ? g[0].z : null;
+                    if (z && !web.partial) {
+                        const have = new Set(g.map((x) => x.d)), miss = [];
+                        for (let i = 0; i < z.n; i++) if (!have.has(i)) miss.push(i);
+                        if (miss.length) { add('erreur', 'WEB', ref, 'Sous-casier(s) manquant(s)', `manque ${miss.join(', ')} (size ${sizes[0]} = ${z.n} portes)`); webMissing[l] = new Set(miss); }
+                    }
+                });
+            }
+
+            // ===== PLC =====
+            if (plcLoaded) {
+                Object.keys(plcInfo).forEach((l) => {
+                    const p = plcInfo[l], ref = `Casier ${l}`;
+                    const used = p.numSub > 0 || Object.keys(p.states).some((k) => p.states[k] !== '');
+                    if (!used) return;
+                    const z = sz(p.size);
+                    if (!z) add('erreur', 'PLC', ref, 'Format Size', p.size === '' ? 'Size vide' : `« ${p.size} » (attendu : La-b)`);
+                    else if (p.numSub !== z.n) add('erreur', 'PLC', ref, 'NumSub ≠ Size', `NumSub = ${p.numSub} mais Size ${p.size} = ${z.n}`);
+                    if (p.lines && p.columns && p.numSub !== p.lines * p.columns) add('alerte', 'PLC', ref, 'NumSub ≠ Lines × Columns', `NumSub = ${p.numSub}, ${p.lines} × ${p.columns} = ${p.lines * p.columns}`);
+                    if (!['HT', 'MT', 'LT'].includes(p.area)) add('erreur', 'PLC', ref, 'Area inconnue', p.area === '' ? 'Area vide' : `« ${p.area} » (attendu : HT, MT, LT)`);
+                    if (p.numSub > 10) add('erreur', 'PLC', ref, 'Plus de 10 portes', `NumSub = ${p.numSub} : le numéro à 4 chiffres ne peut pas les représenter`);
+                    Object.keys(p.states).forEach((k) => {
+                        const v = p.states[k], sref = `${ref} · State_SUB[${k}]`;
+                        if (v !== '' && !PS.includes(v)) add('erreur', 'PLC', sref, 'État inconnu', `« ${v.toUpperCase()} » (attendu : B2, CV, KO)`);
+                        if (v !== '' && +k >= p.numSub) add('erreur', 'PLC', sref, 'État sur un sous-casier inexistant', `état « ${v.toUpperCase()} » alors que NumSub = ${p.numSub}`);
+                        if (v === '' && +k < p.numSub) add('erreur', 'PLC', sref, 'État vide sur un sous-casier existant', `NumSub = ${p.numSub}`);
+                    });
+                });
+            }
+
+            // ===== WEB × PLC =====
+            if (webLoaded && plcLoaded) {
+                const all = new Set([...Object.keys(byLocker), ...Object.keys(plcInfo).filter((l) => plcInfo[l].numSub > 0)]);
+                all.forEach((l) => {
+                    const g = byLocker[l], pi = plcInfo[l], p = pi && pi.numSub > 0 ? pi : null, ref = `Casier ${l}`;
+                    if (g && !p) { add('erreur', 'WEB / PLC', ref, 'Casier inconnu du PLC', `${g.length} entrée(s) WEB mais aucune porte côté PLC (NumSub = 0 ou casier absent)`); return; }
+                    if (!g && p) { if (!web.partial) add('erreur', 'WEB / PLC', ref, 'Casier absent du WEB', `${p.numSub} porte(s) côté PLC, aucune entrée WEB`); return; }
+                    if (!g || !p) return;
+                    const sizes = [...new Set(g.map((x) => x.e.size))], types = [...new Set(g.map((x) => x.e.type))];
+                    if (sizes.length === 1 && sizes[0] && p.size && sizes[0].toUpperCase() !== p.size.toUpperCase()) add('erreur', 'WEB / PLC', ref, 'Taille WEB ≠ PLC', `WEB ${sizes[0]} / PLC ${p.size}`);
+                    if (types.length === 1 && TYPE_MAP[types[0]] && p.area && TYPE_MAP[types[0]] !== p.area) add('erreur', 'WEB / PLC', ref, 'Type WEB ≠ PLC', `WEB ${types[0]} (= ${TYPE_MAP[types[0]]}) / PLC ${p.area}`);
+                    const wr = g[0].e.rack;
+                    if (/^\d{4}$/.test(wr) && /^\d{4}$/.test(p.rack) && wr !== p.rack) add('alerte', 'WEB / PLC', ref, 'Rack WEB ≠ PLC', `WEB ${wr} / PLC ${p.rack}`);
+                    const have = new Set(g.map((x) => x.d));
+                    const missW = [], extraW = [];
+                    for (let i = 0; i < p.numSub && i < 10; i++) if (!have.has(i) && !(webMissing[l] && webMissing[l].has(i))) missW.push(i);
+                    have.forEach((d) => { const z0 = g[0].z; if (d >= p.numSub && !(z0 && d >= z0.n)) extraW.push(d); });
+                    if (!web.partial && missW.length) add('erreur', 'WEB / PLC', ref, 'Sous-casier(s) absent(s) du WEB', `présent(s) au PLC (NumSub = ${p.numSub}) : ${missW.join(', ')}`);
+                    if (extraW.length) add('erreur', 'WEB / PLC', ref, 'Sous-casier(s) absent(s) du PLC', `présent(s) au WEB mais hors NumSub = ${p.numSub} : ${extraW.sort().join(', ')}`);
+                });
+            }
+
+            // ===== NOTION =====
+            if (notionLoaded) {
+                const okStates = NOTION_STATES.map((x) => x.toUpperCase().replace(/\s/g, ''));
+                const knownLockers = new Set([...Object.keys(byLocker), ...Object.keys(plcInfo).filter((l) => plcInfo[l].numSub > 0)].map(Number));
+                const knownRacks = new Set();
+                web.entries.forEach((e) => { if (e.rack) knownRacks.add(e.rack.toUpperCase()); });
+                Object.keys(plcInfo).forEach((l) => { if (plcInfo[l].rack) knownRacks.add(plcInfo[l].rack); });
+                const seenN = {};
+                notion.entries.forEach((e) => {
+                    const ref = e.name || '(sans nom)';
+                    const stN = e.state.toUpperCase().replace(/\s/g, '');
+                    if (e.cols < 2) add('erreur', 'NOTION', ref, 'Ligne incomplète', 'colonnes manquantes (nom, site, état attendus)');
+                    else if (!okStates.includes(stN)) add('erreur', 'NOTION', ref, 'État inconnu', e.state === '' ? 'état vide' : `« ${e.state} » (attendu : ${NOTION_STATES.join(', ')})`);
+                    const pn = parseNotionName(e.name);
+                    if (pn.type === 'other') { add('erreur', 'NOTION', ref, 'Nom non reconnu', 'attendu : « Casier N », « Casier N - a » ou « Rack XXXX »'); return; }
+                    const keys = [];
+                    if (pn.type === 'rack') {
+                        if (!/^[0-9A-Z]{4}$/.test(pn.rack)) add('alerte', 'NOTION', ref, 'Format rack', `« ${pn.rack} » (4 caractères attendus)`);
+                        else if (webLoaded && !web.partial && !knownRacks.has(pn.rack)) add('alerte', 'NOTION', ref, 'Rack inconnu du WEB et du PLC', '');
+                        keys.push('R' + pn.rack);
+                    } else {
+                        if (pn.first.length > 4) add('erreur', 'NOTION', ref, 'Numéro de casier trop long', `« ${pn.first} »`);
+                        const left = pn.rest.replace(/\d+/g, '').replace(/\bet\b/gi, '').replace(/[\s\-–—,;&/+]/g, '');
+                        if (left) add('alerte', 'NOTION', ref, 'Texte non compris dans le nom', `« ${pn.rest.trim()} » : seuls des numéros de sous-casier sont attendus`);
+                        if (pn.first.length >= 4 && /\d/.test(pn.rest)) add('alerte', 'NOTION', ref, 'Nom ambigu', 'numéro à 4 chiffres suivi d\u2019une subdivision');
+                        if (pn.subs.some((x) => x > 9)) add('erreur', 'NOTION', ref, 'Sous-casier invalide', `sous-casier ${pn.subs.filter((x) => x > 9).join(', ')} (un seul chiffre attendu)`);
+                        if (knownLockers.size && !knownLockers.has(pn.l)) add('alerte', 'NOTION', ref, 'Casier inconnu du WEB et du PLC', `casier ${pn.l}`);
+                        const pi = plcInfo[pn.l];
+                        if (pi && pi.numSub > 0) pn.ids.forEach((id) => { if (id % 10 >= pi.numSub) add('alerte', 'NOTION', ref, 'Sous-casier inexistant', `porte ${id % 10} alors que le casier ${pn.l} n'a que ${pi.numSub} porte(s) au PLC`); });
+                        if (pn.type === 'locker') keys.push('L' + pn.l); else pn.ids.forEach((id) => keys.push('S' + id));
+                    }
+                    keys.forEach((k) => { (seenN[k] = seenN[k] || []).push(e); });
+                });
+                const lockWhole = new Set(), lockSub = new Set();
+                Object.keys(seenN).forEach((k) => {
+                    const g = seenN[k];
+                    const label = k[0] === 'R' ? `Rack ${k.slice(1)}` : k[0] === 'L' ? `Casier ${k.slice(1)}` : `#${k.slice(1)}`;
+                    if (k[0] === 'L') lockWhole.add(+k.slice(1)); if (k[0] === 'S') lockSub.add(Math.floor(+k.slice(1) / 10));
+                    if (g.length < 2) return;
+                    const sts = [...new Set(g.map((e) => e.state.toUpperCase().replace(/\s/g, '')))];
+                    if (sts.length > 1) add('erreur', 'NOTION', label, 'Doublon avec états différents', g.map((e) => `« ${e.name.trim()} » : ${e.state}`).join(' · '));
+                    else add('alerte', 'NOTION', label, 'Doublon', `${g.length} lignes identiques`);
+                });
+                lockWhole.forEach((l) => { if (lockSub.has(l)) add('alerte', 'NOTION', `Casier ${l}`, 'Casier entier et sous-casier déclarés', 'le casier entier et au moins une subdivision ont chacun une ligne'); });
+            }
+
+            const rank = { erreur: 0, alerte: 1 };
+            const srcOrder = { 'WEB': 0, 'PLC': 1, 'WEB / PLC': 2, 'NOTION': 3 };
+            out.sort((a, b) => rank[a.sev] - rank[b.sev] || srcOrder[a.src] - srcOrder[b.src] || a.ref.localeCompare(b.ref, 'fr', { numeric: true }) || a.title.localeCompare(b.title));
+            return { items: out, loaded: { web: webLoaded, plc: plcLoaded, notion: notionLoaded } };
+        }
         // </core>
 
         /* =====================================================================
@@ -595,6 +758,95 @@
             );
         }
 
+        function IncPanel({ inc, machine, showToast }) {
+            const [q, setQ] = useState('');
+            const [src, setSrc] = useState('all');
+            const [sev, setSev] = useState('all');
+            const items = inc.items;
+            const rows = useMemo(() => items.filter((a) => {
+                if (src !== 'all' && a.src !== src) return false;
+                if (sev !== 'all' && a.sev !== sev) return false;
+                const t = q.trim().toLowerCase();
+                return !t || `${a.ref} ${a.title} ${a.detail}`.toLowerCase().includes(t);
+            }), [items, q, src, sev]);
+            const nErr = items.filter((a) => a.sev === 'erreur').length;
+            const nWarn = items.length - nErr;
+            const srcs = ['WEB', 'PLC', 'WEB / PLC', 'NOTION'];
+            const srcLabel = { 'WEB': 'WEB', 'PLC': 'AUTOMATE', 'WEB / PLC': 'WEB / AUTOMATE', 'NOTION': 'NOTION' };
+            const exportCsv = () => {
+                const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+                const lines = rows.map((a) => [a.sev, srcLabel[a.src], a.ref, a.title, a.detail].map(esc).join(';'));
+                downloadFile(`incoherences_machine${machine}_${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + [['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
+                showToast(`${rows.length} incohérences exportées`);
+            };
+            const sevCls = (v) => v === 'erreur'
+                ? 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30'
+                : 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30';
+            const chip = (active) => `px-3 py-1 rounded-full text-xs font-medium border transition ${active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`;
+            const notLoaded = ['web', 'plc', 'notion'].filter((k) => !inc.loaded[k]).map((k) => ({ web: 'WEB', plc: 'AUTOMATE', notion: 'NOTION' })[k]);
+            return (
+                <div className="space-y-4 pop">
+                    {notLoaded.length > 0 && (
+                        <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm bg-slate-100 text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                            <Icon n="warn" className="w-5 h-5 shrink-0" /><span>Source(s) non importée(s) : {notLoaded.join(', ')}. Les contrôles qui les concernent sont ignorés.</span>
+                        </div>
+                    )}
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                        <Kpi label="Erreurs" value={nErr} tone={nErr ? 'bad' : 'good'} sub="Donnée invalide ou manquante" />
+                        <Kpi label="Alertes" value={nWarn} sub="À vérifier" />
+                        {['WEB', 'PLC'].map((k) => <Kpi key={k} label={srcLabel[k]} value={items.filter((a) => a.src === k).length} sub={k === 'WEB' ? 'Format et structure du JSON' : 'Variables SoMachine'} />)}
+                    </div>
+                    <div className={`${CARD} overflow-hidden`}>
+                        {items.length === 0 ? (
+                            <div className="py-14 text-center">
+                                <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-500 flex items-center justify-center"><Icon n="check" className="w-8 h-8" /></div>
+                                <p className="mt-4 font-semibold text-emerald-600 dark:text-emerald-400">Aucune incohérence</p>
+                                <p className="text-sm text-slate-500 dark:text-slate-400">Formats et structures cohérents dans les sources importées.</p>
+                            </div>
+                        ) : (
+                            <>
+                                <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 space-y-3">
+                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                        <div className="flex items-center gap-2"><Icon n="alert" className="w-6 h-6 text-orange-500" /><h3 className="font-bold text-orange-600 dark:text-orange-400">{items.length} incohérence(s)</h3>{rows.length !== items.length && <span className="text-xs text-slate-500">· {rows.length} affichée(s)</span>}</div>
+                                        <div className="flex items-center gap-2">
+                                            <div className="relative flex-1 md:w-64"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                                <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Casier, rack, problème…" className={`${inputCls} pl-9`} /></div>
+                                            <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="download" className="w-4 h-4" />CSV</button>
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button onClick={() => setSrc('all')} className={chip(src === 'all')}>Toutes sources <span className="opacity-70 tnum">{items.length}</span></button>
+                                        {srcs.map((k) => <button key={k} onClick={() => setSrc(k)} className={chip(src === k)}>{srcLabel[k]} <span className="opacity-70 tnum">{items.filter((a) => a.src === k).length}</span></button>)}
+                                        <span className="w-px bg-slate-200 dark:bg-slate-700 mx-1"></span>
+                                        {[['all', 'Toutes gravités'], ['erreur', 'Erreurs'], ['alerte', 'Alertes']].map(([k, l]) => <button key={k} onClick={() => setSev(k)} className={chip(sev === k)}>{l}</button>)}
+                                    </div>
+                                </div>
+                                <div className="overflow-auto max-h-[62vh] thin-scroll">
+                                    <table className="w-full text-sm text-left">
+                                        <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                            <tr>{['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map((h) => <th key={h} className="px-4 py-3 font-semibold uppercase tracking-wide text-[11px]">{h}</th>)}</tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                            {rows.map((a, i) => (
+                                                <tr key={i} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors align-top">
+                                                    <td className="px-4 py-2.5"><span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-semibold ring-1 ring-inset ${sevCls(a.sev)}`}>{a.sev === 'erreur' ? 'Erreur' : 'Alerte'}</span></td>
+                                                    <td className="px-4 py-2.5 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">{srcLabel[a.src]}</td>
+                                                    <td className="px-4 py-2.5 font-bold tnum whitespace-nowrap">{a.ref}</td>
+                                                    <td className="px-4 py-2.5 font-medium">{a.title}</td>
+                                                    <td className="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">{a.detail}</td>
+                                                </tr>
+                                            ))}
+                                            {rows.length === 0 && <tr><td colSpan="5" className="text-center py-10 text-slate-500">Aucun résultat pour ces filtres.</td></tr>}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
         function OccPanel({ occ, machine, vmap, onValidate, onReopen, showToast }) {
             const [q, setQ] = useState('');
             const [f, setF] = useState('all');
@@ -842,6 +1094,7 @@
                 if (readyCount === 0) { showToast('Importez au moins une source avant de lancer l’analyse'); return; }
                 const r = compare(webP, notionP, plcP);
                 const occ = compareOccupancy(webP, plcP);
+                const inc = audit(webP, plcP, notionP);
                 const prev = history.find((h) => String(h.machine) === String(machineId) && Array.isArray(h.ids));
                 const prevSet = new Set(prev ? prev.ids : []);
                 const curSet = new Set(r.anomalies.map((a) => a.id));
@@ -860,7 +1113,7 @@
                 occ.items.forEach((a) => { if (oldO[a.id]) keepO[a.id] = oldO[a.id]; });
                 if (Object.keys(oldO).length !== Object.keys(keepO).length) persistValidated({ ...validatedRef.current, [oKey]: keepO });
                 const activeCount = r.anomalies.filter((a) => !(keepM[a.id] && keepM[a.id].snap === vKey(a))).length;
-                setResult({ ...r, occ, newIds, resolved, hasPrev: !!prev, ranAt: now.toLocaleString('fr-FR'), machine: machineId, webPartial: webP.partial, sig: signature, sources: readyCount });
+                setResult({ ...r, occ, inc, newIds, resolved, hasPrev: !!prev, ranAt: now.toLocaleString('fr-FR'), machine: machineId, webPartial: webP.partial, sig: signature, sources: readyCount });
                 setSearch(''); setFilter('all');
                 const entry = { date: now.toLocaleString('fr-FR'), ts: now.getTime(), machine: machineId, count: activeCount, total: r.total, ids: r.anomalies.map((a) => a.id) };
                 const next = [entry, ...history].slice(0, 20);
@@ -1063,14 +1316,14 @@
                                         )}
 
                                         <div className="flex gap-1 p-1 rounded-xl bg-slate-200/60 dark:bg-slate-800/60 w-fit">
-                                            {[['pannes', 'Pannes', view.active.length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length]].map(([k, l, n]) => (
+                                            {[['pannes', 'Pannes', view.active.length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length], ['incoh', 'Incohérences', result.inc.items.length]].map(([k, l, n]) => (
                                                 <button key={k} onClick={() => setTab(k)} className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-sm font-semibold transition ${tab === k ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'}`}>
-                                                    {l}<span className={`px-1.5 py-0.5 rounded-full text-[11px] tnum ${n ? (k === 'pannes' ? 'bg-red-100 text-red-600 dark:bg-red-500/15 dark:text-red-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300') : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300'}`}>{n}</span>
+                                                    {l}<span className={`px-1.5 py-0.5 rounded-full text-[11px] tnum ${n ? (k === 'pannes' ? 'bg-red-100 text-red-600 dark:bg-red-500/15 dark:text-red-300' : k === 'incoh' ? 'bg-orange-100 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300') : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300'}`}>{n}</span>
                                                 </button>
                                             ))}
                                         </div>
 
-                                        {tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machine} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
+                                        {tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machine} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machine} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
                                             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                                                 <Kpi label="À traiter" value={view.active.length} tone={view.active.length ? 'bad' : 'good'}
                                                     sub={(view.done.length ? `${view.done.length} validée(s) · ` : '') + (result.hasPrev ? `${result.newIds.size} nouvelle(s) · ${result.resolved} résolue(s) vs précédente` : 'Première analyse de cette machine')} />
