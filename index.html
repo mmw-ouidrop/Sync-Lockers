@@ -444,6 +444,7 @@
             out.sort((a, b) => rank[a.sev] - rank[b.sev] || srcOrder[a.src] - srcOrder[b.src] || a.ref.localeCompare(b.ref, 'fr', { numeric: true }) || a.title.localeCompare(b.title));
             return { items: out, loaded: { web: webLoaded, plc: plcLoaded, notion: notionLoaded } };
         }
+        const incKey = (a) => `${a.src}|${a.ref}|${a.title}`;
         // </core>
 
         /* =====================================================================
@@ -758,32 +759,45 @@
             );
         }
 
-        function IncPanel({ inc, machine, showToast }) {
+        function IncPanel({ inc, machine, vmap, onValidate, onReopen, showToast }) {
             const [q, setQ] = useState('');
             const [src, setSrc] = useState('all');
             const [sev, setSev] = useState('all');
-            const items = inc.items;
-            const rows = useMemo(() => items.filter((a) => {
+            const [showDone, setShowDone] = useState(false);
+            const [sel, setSel] = useState(() => new Set());
+            const ik = incKey;
+            const isDone = (a) => !!vmap[ik(a)] && vmap[ik(a)].snap === a.detail;
+            const isChanged = (a) => !!vmap[ik(a)] && vmap[ik(a)].snap !== a.detail;
+            const active = useMemo(() => inc.items.filter((a) => !isDone(a)), [inc, vmap]);
+            const done = useMemo(() => inc.items.filter((a) => isDone(a)), [inc, vmap]);
+            const base = showDone ? done : active;
+            const rows = useMemo(() => base.filter((a) => {
                 if (src !== 'all' && a.src !== src) return false;
                 if (sev !== 'all' && a.sev !== sev) return false;
                 const t = q.trim().toLowerCase();
                 return !t || `${a.ref} ${a.title} ${a.detail}`.toLowerCase().includes(t);
-            }), [items, q, src, sev]);
-            const nErr = items.filter((a) => a.sev === 'erreur').length;
-            const nWarn = items.length - nErr;
+            }), [base, q, src, sev]);
+            useEffect(() => { setSel(new Set()); }, [q, src, sev, showDone, inc]);
+            const nErr = active.filter((a) => a.sev === 'erreur').length;
+            const nWarn = active.length - nErr;
+            const selRows = rows.filter((a) => sel.has(ik(a)));
+            const allSel = rows.length > 0 && rows.every((a) => sel.has(ik(a)));
+            const toggle = (k) => setSel((s0) => { const n = new Set(s0); n.has(k) ? n.delete(k) : n.add(k); return n; });
+            const fmtTs = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
             const srcs = ['WEB', 'PLC', 'WEB / PLC', 'NOTION'];
             const srcLabel = { 'WEB': 'WEB', 'PLC': 'AUTOMATE', 'WEB / PLC': 'WEB / AUTOMATE', 'NOTION': 'NOTION' };
             const exportCsv = () => {
                 const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
                 const lines = rows.map((a) => [a.sev, srcLabel[a.src], a.ref, a.title, a.detail].map(esc).join(';'));
-                downloadFile(`incoherences_machine${machine}_${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + [['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
+                downloadFile(`incoherences_machine${machine}_${new Date().toISOString().slice(0, 10)}.csv`, '﻿' + [['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
                 showToast(`${rows.length} incohérences exportées`);
             };
             const sevCls = (v) => v === 'erreur'
                 ? 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30'
                 : 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30';
-            const chip = (active) => `px-3 py-1 rounded-full text-xs font-medium border transition ${active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`;
+            const chip = (active0) => `px-3 py-1 rounded-full text-xs font-medium border transition ${active0 ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`;
             const notLoaded = ['web', 'plc', 'notion'].filter((k) => !inc.loaded[k]).map((k) => ({ web: 'WEB', plc: 'AUTOMATE', notion: 'NOTION' })[k]);
+            const act = 'inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition';
             return (
                 <div className="space-y-4 pop">
                     {notLoaded.length > 0 && (
@@ -792,12 +806,12 @@
                         </div>
                     )}
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                        <Kpi label="Erreurs" value={nErr} tone={nErr ? 'bad' : 'good'} sub="Donnée invalide ou manquante" />
+                        <Kpi label="Erreurs" value={nErr} tone={nErr ? 'bad' : 'good'} sub={done.length ? `${done.length} validée(s) · donnée invalide ou manquante` : 'Donnée invalide ou manquante'} />
                         <Kpi label="Alertes" value={nWarn} sub="À vérifier" />
-                        {['WEB', 'PLC'].map((k) => <Kpi key={k} label={srcLabel[k]} value={items.filter((a) => a.src === k).length} sub={k === 'WEB' ? 'Format et structure du JSON' : 'Variables SoMachine'} />)}
+                        {['WEB', 'PLC'].map((k) => <Kpi key={k} label={srcLabel[k]} value={active.filter((a) => a.src === k).length} sub={k === 'WEB' ? 'Format et structure du JSON' : 'Variables SoMachine'} />)}
                     </div>
                     <div className={`${CARD} overflow-hidden`}>
-                        {items.length === 0 ? (
+                        {inc.items.length === 0 ? (
                             <div className="py-14 text-center">
                                 <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-500 flex items-center justify-center"><Icon n="check" className="w-8 h-8" /></div>
                                 <p className="mt-4 font-semibold text-emerald-600 dark:text-emerald-400">Aucune incohérence</p>
@@ -807,7 +821,14 @@
                             <>
                                 <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 space-y-3">
                                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                                        <div className="flex items-center gap-2"><Icon n="alert" className="w-6 h-6 text-orange-500" /><h3 className="font-bold text-orange-600 dark:text-orange-400">{items.length} incohérence(s)</h3>{rows.length !== items.length && <span className="text-xs text-slate-500">· {rows.length} affichée(s)</span>}</div>
+                                        <div className="flex items-center gap-2">
+                                            {showDone
+                                                ? <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">{done.length} incohérence(s) validée(s)</h3></>
+                                                : active.length > 0
+                                                    ? <><Icon n="alert" className="w-6 h-6 text-orange-500" /><h3 className="font-bold text-orange-600 dark:text-orange-400">{active.length} incohérence(s) à traiter</h3></>
+                                                    : <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">Tout est traité</h3></>}
+                                            {rows.length !== base.length && <span className="text-xs text-slate-500">· {rows.length} affichée(s)</span>}
+                                        </div>
                                         <div className="flex items-center gap-2">
                                             <div className="relative flex-1 md:w-64"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                                                 <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Casier, rack, problème…" className={`${inputCls} pl-9`} /></div>
@@ -815,28 +836,55 @@
                                         </div>
                                     </div>
                                     <div className="flex flex-wrap gap-2">
-                                        <button onClick={() => setSrc('all')} className={chip(src === 'all')}>Toutes sources <span className="opacity-70 tnum">{items.length}</span></button>
-                                        {srcs.map((k) => <button key={k} onClick={() => setSrc(k)} className={chip(src === k)}>{srcLabel[k]} <span className="opacity-70 tnum">{items.filter((a) => a.src === k).length}</span></button>)}
+                                        <button onClick={() => setSrc('all')} className={chip(src === 'all')}>Toutes sources <span className="opacity-70 tnum">{base.length}</span></button>
+                                        {srcs.map((k) => <button key={k} onClick={() => setSrc(k)} className={chip(src === k)}>{srcLabel[k]} <span className="opacity-70 tnum">{base.filter((a) => a.src === k).length}</span></button>)}
                                         <span className="w-px bg-slate-200 dark:bg-slate-700 mx-1"></span>
                                         {[['all', 'Toutes gravités'], ['erreur', 'Erreurs'], ['alerte', 'Alertes']].map(([k, l]) => <button key={k} onClick={() => setSev(k)} className={chip(sev === k)}>{l}</button>)}
+                                        {(done.length > 0 || showDone) && <><span className="w-px bg-slate-200 dark:bg-slate-700 mx-1"></span><button onClick={() => setShowDone(!showDone)} className={chip(showDone)}>Validées <span className="opacity-70 tnum">{done.length}</span></button></>}
                                     </div>
+                                    {selRows.length > 0 && (
+                                        <div className="pop flex flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30">
+                                            <span className="text-sm font-medium text-indigo-700 dark:text-indigo-200 tnum">{selRows.length} sélectionnée(s)</span>
+                                            {showDone
+                                                ? <button onClick={() => { onReopen(selRows); setSel(new Set()); }} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition"><Icon n="undo" className="w-4 h-4" />Rouvrir la sélection</button>
+                                                : <button onClick={() => { onValidate(selRows); setSel(new Set()); }} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 transition"><Icon n="tick" className="w-4 h-4" />Valider la sélection</button>}
+                                            <button onClick={() => setSel(new Set())} className="text-sm text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition">Désélectionner</button>
+                                        </div>
+                                    )}
+                                    {showDone && done.length > 0 && selRows.length === 0 && (
+                                        <button onClick={() => onReopen(done)} className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-300 underline underline-offset-2">Tout rouvrir</button>
+                                    )}
                                 </div>
                                 <div className="overflow-auto max-h-[62vh] thin-scroll">
                                     <table className="w-full text-sm text-left">
                                         <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                                            <tr>{['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map((h) => <th key={h} className="px-4 py-3 font-semibold uppercase tracking-wide text-[11px]">{h}</th>)}</tr>
+                                            <tr>
+                                                <th className="pl-4 pr-0 py-3 w-8"><input type="checkbox" checked={allSel} disabled={rows.length === 0} onChange={() => setSel(allSel ? new Set() : new Set(rows.map(ik)))} aria-label="Tout sélectionner" className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></th>
+                                                {['Gravité', 'Source', 'Référence', 'Problème', 'Détail'].map((h) => <th key={h} className="px-4 py-3 font-semibold uppercase tracking-wide text-[11px]">{h}</th>)}
+                                                <th className="px-4 py-3 w-px"></th>
+                                            </tr>
                                         </thead>
                                         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                                            {rows.map((a, i) => (
-                                                <tr key={i} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors align-top">
+                                            {rows.map((a) => (
+                                                <tr key={ik(a)} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors align-top ${sel.has(ik(a)) ? 'bg-indigo-50/60 dark:bg-indigo-500/5' : ''} ${showDone ? 'opacity-75' : ''}`}>
+                                                    <td className="pl-4 pr-0 py-2.5"><input type="checkbox" checked={sel.has(ik(a))} onChange={() => toggle(ik(a))} aria-label={`Sélectionner ${a.ref}`} className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></td>
                                                     <td className="px-4 py-2.5"><span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-semibold ring-1 ring-inset ${sevCls(a.sev)}`}>{a.sev === 'erreur' ? 'Erreur' : 'Alerte'}</span></td>
                                                     <td className="px-4 py-2.5 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">{srcLabel[a.src]}</td>
                                                     <td className="px-4 py-2.5 font-bold tnum whitespace-nowrap">{a.ref}</td>
-                                                    <td className="px-4 py-2.5 font-medium">{a.title}</td>
+                                                    <td className="px-4 py-2.5 font-medium">
+                                                        {a.title}
+                                                        {isChanged(a) && <span title="Le détail a changé depuis la validation" className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">Modifié</span>}
+                                                        {showDone && vmap[ik(a)] && <div className="text-[10px] font-normal text-slate-400 tnum">validée le {fmtTs(vmap[ik(a)].ts)}</div>}
+                                                    </td>
                                                     <td className="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">{a.detail}</td>
+                                                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                                                        {showDone
+                                                            ? <button onClick={() => onReopen([a])} className={`${act} font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800`}><Icon n="undo" className="w-3.5 h-3.5" />Rouvrir</button>
+                                                            : <button onClick={() => onValidate([a])} title="Marquer comme corrigé ou accepté" className={`${act} text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/10 ring-1 ring-inset ring-emerald-200 dark:ring-emerald-500/30 hover:bg-emerald-100 dark:hover:bg-emerald-500/20`}><Icon n="tick" className="w-3.5 h-3.5" />Valider</button>}
+                                                    </td>
                                                 </tr>
                                             ))}
-                                            {rows.length === 0 && <tr><td colSpan="5" className="text-center py-10 text-slate-500">Aucun résultat pour ces filtres.</td></tr>}
+                                            {rows.length === 0 && <tr><td colSpan="8" className="text-center py-10 text-slate-500">{!showDone && active.length === 0 ? 'Toutes les incohérences ont été validées.' : 'Aucun résultat pour ces filtres.'}</td></tr>}
                                         </tbody>
                                     </table>
                                 </div>
@@ -1112,6 +1160,11 @@
                 const keepO = {};
                 occ.items.forEach((a) => { if (oldO[a.id]) keepO[a.id] = oldO[a.id]; });
                 if (Object.keys(oldO).length !== Object.keys(keepO).length) persistValidated({ ...validatedRef.current, [oKey]: keepO });
+                const iKey = 'inc:' + machineId;
+                const oldI = validatedRef.current[iKey] || {};
+                const keepI = {};
+                inc.items.forEach((a) => { if (oldI[incKey(a)]) keepI[incKey(a)] = oldI[incKey(a)]; });
+                if (Object.keys(oldI).length !== Object.keys(keepI).length) persistValidated({ ...validatedRef.current, [iKey]: keepI });
                 const activeCount = r.anomalies.filter((a) => !(keepM[a.id] && keepM[a.id].snap === vKey(a))).length;
                 setResult({ ...r, occ, inc, newIds, resolved, hasPrev: !!prev, ranAt: now.toLocaleString('fr-FR'), machine: machineId, webPartial: webP.partial, sig: signature, sources: readyCount });
                 setSearch(''); setFilter('all');
@@ -1131,6 +1184,17 @@
                 list.forEach((a) => { if (on) m[a.id] = { ts, snap: occSnap(a) }; else delete m[a.id]; });
                 persistValidated({ ...validatedRef.current, [occKey]: m });
                 showToast(`${list.length} écart(s) ${on ? 'validé(s)' : 'rouvert(s)'}`, () => { persistValidated({ ...validatedRef.current, [occKey]: prevM }); setToast(null); });
+            };
+
+            const incMapKey = result ? 'inc:' + result.machine : '';
+            const markInc = (list, on) => {
+                if (!list.length || !result) return;
+                const prevM = validatedRef.current[incMapKey] || {};
+                const m = { ...prevM };
+                const ts = Date.now();
+                list.forEach((a) => { if (on) m[incKey(a)] = { ts, snap: a.detail }; else delete m[incKey(a)]; });
+                persistValidated({ ...validatedRef.current, [incMapKey]: m });
+                showToast(`${list.length} incohérence(s) ${on ? 'validée(s)' : 'rouverte(s)'}`, () => { persistValidated({ ...validatedRef.current, [incMapKey]: prevM }); setToast(null); });
             };
 
             const clearHistory = () => { setHistory([]); store.del('sync_history'); };
@@ -1316,14 +1380,14 @@
                                         )}
 
                                         <div className="flex gap-1 p-1 rounded-xl bg-slate-200/60 dark:bg-slate-800/60 w-fit">
-                                            {[['pannes', 'Pannes', view.active.length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length], ['incoh', 'Incohérences', result.inc.items.length]].map(([k, l, n]) => (
+                                            {[['pannes', 'Pannes', view.active.length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length], ['incoh', 'Incohérences', result.inc.items.filter((a) => { const v = (validated[incMapKey] || {})[incKey(a)]; return !(v && v.snap === a.detail); }).length]].map(([k, l, n]) => (
                                                 <button key={k} onClick={() => setTab(k)} className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-sm font-semibold transition ${tab === k ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'}`}>
                                                     {l}<span className={`px-1.5 py-0.5 rounded-full text-[11px] tnum ${n ? (k === 'pannes' ? 'bg-red-100 text-red-600 dark:bg-red-500/15 dark:text-red-300' : k === 'incoh' ? 'bg-orange-100 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300') : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300'}`}>{n}</span>
                                                 </button>
                                             ))}
                                         </div>
 
-                                        {tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machine} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machine} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
+                                        {tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machine} vmap={validated[incMapKey] || {}} onValidate={(l) => markInc(l, true)} onReopen={(l) => markInc(l, false)} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machine} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
                                             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                                                 <Kpi label="À traiter" value={view.active.length} tone={view.active.length ? 'bad' : 'good'}
                                                     sub={(view.done.length ? `${view.done.length} validée(s) · ` : '') + (result.hasPrev ? `${result.newIds.size} nouvelle(s) · ${result.resolved} résolue(s) vs précédente` : 'Première analyse de cette machine')} />
