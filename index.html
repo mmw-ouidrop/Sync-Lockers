@@ -72,6 +72,15 @@
 
         // ID = numéro à 4 chiffres : 3 chiffres de casier + 1 chiffre de sous-casier ("0380" -> 380 = casier 38, sous-casier 0)
         const lockerOf = (id) => Math.floor(id / 10);
+        // Rack : clé canonique numérique ("11A3" => "11103"), alias lisible, code depuis l'index bkRack[X]
+        const normalizeRack = (raw) => {
+            const s = String(raw == null ? '' : raw).trim().toUpperCase();
+            const m = /^([12])([12])([A-F])([1-3])$/.exec(s);
+            return m ? m[1] + m[2] + (m[3].charCodeAt(0) - 55) + m[4] : s;
+        };
+        const rackAlias = (k) => { const m = /^([12])([12])(1[0-5])([1-3])$/.exec(k || ''); return m ? m[1] + m[2] + String.fromCharCode(55 + +m[3]) + m[4] : ''; };
+        const rackLabel = (k) => { const a = rackAlias(k); return a ? `${k} (${a})` : (k || ''); };
+        const rackCodeOfIdx = (x) => { const i = x - 1; return '' + (Math.floor(i / 90) + 1) + (Math.floor((i % 90) / 45) + 1) + (Math.floor((i % 45) / 3) + 1) + (i % 3 + 1); };
         const subOf = (id) => id % 10;
 
         function readJsonLoose(text) {
@@ -172,7 +181,7 @@
                     else locker[l] = mergeNotion(locker[l], state);
                     count++;
                 } else if ((m = name.match(/^rack\s*(\S+)/i))) {
-                    const k = m[1].toUpperCase();
+                    const k = normalizeRack(m[1]);
                     rack[k] = mergeNotion(rack[k], state);
                     count++;
                 } else skipped++;
@@ -181,7 +190,7 @@
         }
 
         function parsePlc(text) {
-            const tmp = {}, numSub = {}, rackDigits = {}, date = {};
+            const tmp = {}, numSub = {}, rackDigits = {}, date = {}, rawRacks = {};
             const info = {};
             const inf = (l) => (info[l] = info[l] || { numSub: 0, size: '', area: '', rack: '', lines: 0, columns: 0, states: {} });
             (text || '').split(/\r?\n/).forEach((line) => {
@@ -197,6 +206,11 @@
                     else if ((m = line.match(/bkLocker\[(\d+)\]\.Lines;(\d+)/))) inf(+m[1]).lines = +m[2];
                     else if ((m = line.match(/bkLocker\[(\d+)\]\.Columns;(\d+)/))) inf(+m[1]).columns = +m[2];
                     else if ((m = line.match(/bkLocker\[(\d+)\]\.Rack\[(\d+)\];(\d+)/))) (rackDigits[+m[1]] = rackDigits[+m[1]] || [])[+m[2]] = m[3];
+                } else if (line.indexOf('bkRack[') >= 0) {
+                    if ((m = line.match(/bkRack\[(\d+)\]\.(Locker|State|Area|Size|PosDrop|PosPick);\s*(?:'([^']*)'|(-?\d+))/))) {
+                        const o = (rawRacks[+m[1]] = rawRacks[+m[1]] || {});
+                        o[m[2]] = m[3] != null ? m[3].trim().toUpperCase() : +m[4];
+                    }
                 } else if ((m = line.match(/bkDate\.w(Year|Month|Day|Hour|Minute);(\d+)/))) date[m[1]] = +m[2];
             });
             const map = {}, rack = {};
@@ -206,13 +220,20 @@
                     const st = tmp[l][s];
                     if (st !== '' || +s < n) map[+l * 10 + +s] = st || 'vide';
                 });
-                const rk = rackDigits[l] ? Array.from(rackDigits[l], (v) => (v == null ? '' : +v >= 10 ? String.fromCharCode(55 + +v) : String(+v))).join('') : '';
+                const rk = rackDigits[l] ? normalizeRack(Array.from(rackDigits[l], (v) => (v == null ? '' : String(+v))).join('')) : '';
                 if (rk && !/^0+$/.test(rk)) rack[l] = rk;
                 if (info[l]) info[l].rack = rk && !/^0+$/.test(rk) ? rk : '';
             });
+            const racks = {};
+            Object.keys(rawRacks).forEach((x) => {
+                const o = rawRacks[x], st = String(o.State || ''), ar = String(o.Area || ''), lk = +o.Locker || 0;
+                if (st === '' && ar === '' && lk === 0) return;
+                const code = rackCodeOfIdx(+x);
+                racks[code] = { x: +x, code, locker: lk, state: st, area: ar, size: o.Size == null ? '' : o.Size, posDrop: o.PosDrop == null ? '' : o.PosDrop, posPick: o.PosPick == null ? '' : o.PosPick };
+            });
             const p2 = (v) => String(v).padStart(2, '0');
             const exportDate = date.Year ? `${p2(date.Day)}/${p2(date.Month)}/${date.Year} ${p2(date.Hour || 0)}:${p2(date.Minute || 0)}` : '';
-            return { map, rack, info, count: Object.keys(map).length, lockers: Object.keys(tmp).length, exportDate };
+            return { map, rack, racks, info, count: Object.keys(map).length, lockers: Object.keys(tmp).length, exportDate };
         }
 
         // Anomalie <=> au moins un système critique ET au moins un système non aligné (état non critique ou casier introuvable)
@@ -231,7 +252,7 @@
                 const r = rackOfId(id).toUpperCase();
                 return r && notion.rack[r] != null ? { st: notion.rack[r], via: r } : { st: null, via: '' };
             };
-            const anomalies = [];
+            const anomalies = [], all = [];
             ids.forEach((id) => {
                 const w = webOf(id) ? webOf(id).state : null;
                 const nn = notionOf(id);
@@ -241,19 +262,21 @@
                 const critCount = (flags.web ? 1 : 0) + (flags.notion ? 1 : 0) + (flags.plc ? 1 : 0);
                 // un état Notion hérité du rack ne suffit pas à créer une anomalie ici : c'est le rôle de l'onglet Racks
                 const rackOnly = flags.notion && nn.via && !flags.web && !flags.plc;
-                if (critCount > 0 && critCount < 3 && !rackOnly) {
-                    anomalies.push({
-                        id, locker: lockerOf(id), sub: subOf(id), rack: rackOfId(id), notionVia: nn.via,
-                        web: w, notion: n, plc: p, flags, critCount,
-                        missing: SYSTEMS.filter((s) => ({ web: w, notion: n, plc: p })[s] == null),
-                        comment: webOf(id) ? webOf(id).comment : ''
-                    });
-                }
+                const isAno = critCount > 0 && critCount < 3 && !rackOnly;
+                const row = {
+                    id, locker: lockerOf(id), sub: subOf(id), rack: rackOfId(id), notionVia: nn.via,
+                    web: w, notion: n, plc: p, flags, critCount,
+                    missing: SYSTEMS.filter((s) => ({ web: w, notion: n, plc: p })[s] == null),
+                    comment: webOf(id) ? webOf(id).comment : '', anomaly: isAno
+                };
+                all.push(row);
+                if (isAno) anomalies.push(row);
             });
             anomalies.sort((a, b) => a.id - b.id);
+            all.sort((a, b) => a.id - b.id);
             const perSystem = { web: 0, notion: 0, plc: 0 };
             anomalies.forEach((a) => SYSTEMS.forEach((s) => { if (a.flags[s]) perSystem[s]++; }));
-            return { anomalies, total: ids.size, perSystem };
+            return { anomalies, all, total: ids.size, perSystem };
         }
 
         // ---- Occupation : WEB (lock = plein, free = vide) vs AUTOMATE (B2 = plein, CV = vide)
@@ -290,7 +313,7 @@
                 if (m[1].length >= 4 && subs.length === 0) { subs = [l % 10]; l = Math.floor(l / 10); }
                 return subs.length ? { type: 'sub', l, subs, first: m[1], rest: m[2], ids: subs.map((x) => l * 10 + x) } : { type: 'locker', l, subs: [], first: m[1], rest: m[2], ids: [] };
             }
-            if ((m = n.match(/^rack\s*(\S+)/i))) return { type: 'rack', rack: m[1].toUpperCase(), ids: [] };
+            if ((m = n.match(/^rack\s*(\S+)/i))) return { type: 'rack', rack: normalizeRack(m[1]), ids: [] };
             return { type: 'other', ids: [] };
         }
         const NOTION_STATES = ['Sous surveillance', 'Sacrifice', 'KO', 'DEAD', 'Diag tech', 'Remis', 'Colis'];
@@ -371,6 +394,37 @@
                 });
             }
 
+            // ===== PLC : bkRack =====
+            const plcRacks = plc.racks || {};
+            if (plcLoaded) {
+                Object.keys(plcRacks).forEach((code) => {
+                    const r = plcRacks[code], ref = 'Rack ' + rackLabel(code);
+                    if (!['EP', 'EL', 'KO', 'FP'].includes(r.state)) add('erreur', 'PLC', ref, 'État rack inconnu', `« ${r.state} » (attendu : EP, EL, KO, FP)`);
+                    if (r.area !== '' && !['HT', 'MT', 'LT'].includes(r.area)) add('erreur', 'PLC', ref, 'Area rack inconnue', `« ${r.area} »`);
+                    if (r.state === 'EP' && r.locker === 0) add('erreur', 'PLC', ref, 'Rack plein sans casier', `bkRack[${r.x}] est EP mais Locker = 0`);
+                    if (r.state === 'EL' && r.locker > 0) add('erreur', 'PLC', ref, 'Rack vide avec casier', `bkRack[${r.x}] est EL mais Locker = ${r.locker}`);
+                    if (r.locker > 0) {
+                        const pi = plcInfo[r.locker];
+                        if (!pi || pi.rack !== code) add('erreur', 'PLC', ref, 'bkRack ≠ bkLocker', `bkRack[${r.x}].Locker = ${r.locker} mais bkLocker[${r.locker}].Rack = ${pi && pi.rack ? rackLabel(pi.rack) : 'aucun'}`);
+                    }
+                });
+                Object.keys(plcInfo).forEach((l) => {
+                    const p = plcInfo[l];
+                    if (!p.rack) return;
+                    const r = plcRacks[p.rack];
+                    if (!r) add('erreur', 'PLC', `Casier ${l}`, 'Rack introuvable', `bkLocker[${l}].Rack = ${rackLabel(p.rack)} : aucun bkRack correspondant`);
+                    else if (r.locker !== +l) add('erreur', 'PLC', `Casier ${l}`, 'bkLocker ≠ bkRack', `bkLocker[${l}].Rack = ${rackLabel(p.rack)} mais bkRack[${r.x}].Locker = ${r.locker}`);
+                });
+                const fpL = new Set();
+                Object.keys(plcRacks).forEach((code) => {
+                    const r = plcRacks[code];
+                    if (r.state !== 'FP') return;
+                    if (r.locker > 0) fpL.add(r.locker);
+                    Object.keys(plcInfo).forEach((l) => { if (plcInfo[l].rack === code) fpL.add(+l); });
+                });
+                fpL.forEach((l) => add('erreur', 'PLC', `Casier ${l}`, 'Casier dans un rack FP', `Casier #${l} rangé dans un rack FP (Fermeture Porte)`));
+            }
+
             // ===== WEB × PLC =====
             if (webLoaded && plcLoaded) {
                 const all = new Set([...Object.keys(byLocker), ...Object.keys(plcInfo).filter((l) => plcInfo[l].numSub > 0)]);
@@ -405,7 +459,7 @@
                     if (pn.type === 'other') { add('erreur', 'NOTION', ref, 'Nom non reconnu', 'attendu : « Casier N », « Casier N - a » ou « Rack XXXX »'); return; }
                     const keys = [];
                     if (pn.type === 'rack') {
-                        if (!/^[0-9A-Z]{4}$/.test(pn.rack)) add('alerte', 'NOTION', ref, 'Format rack', `« ${pn.rack} » (4 caractères attendus)`);
+                        if (!/^[0-9A-Z]{4,5}$/.test(pn.rack)) add('alerte', 'NOTION', ref, 'Format rack', `« ${pn.rack} » (4 ou 5 caractères attendus)`);
                         keys.push('R' + pn.rack);
                     } else {
                         if (pn.first.length > 4) add('erreur', 'NOTION', ref, 'Numéro de casier trop long', `« ${pn.first} »`);
@@ -440,37 +494,40 @@
         }
         // ---- Racks : NOTION (état du rack) vs AUTOMATE (état des sous-casiers des casiers du rack). Le rack WEB est ignoré.
         function compareRacks(plc, notion) {
-            const racks = {};
-            Object.keys(plc.info || {}).forEach((l) => {
-                const p = plc.info[l];
-                if (!p.rack || !(p.numSub > 0)) return;
-                const r = (racks[p.rack] = racks[p.rack] || { code: p.rack, lockers: [], total: 0, ko: 0 });
-                r.lockers.push(+l);
-                for (let k = 0; k < p.numSub && k < 10; k++) { r.total++; if (p.states[k] === 'ko') r.ko++; }
-            });
-            const codes = new Set([...Object.keys(racks), ...Object.keys(notion.rack)]);
-            const items = [];
+            const pr = plc.racks || {};
+            const byLocker = {};
+            Object.keys(plc.rack || {}).forEach((l) => { (byLocker[plc.rack[l]] = byLocker[plc.rack[l]] || []).push(+l); });
+            const codes = new Set([...Object.keys(pr), ...Object.keys(notion.rack)]);
+            const items = [], all = [];
             let compared = 0;
             codes.forEach((code) => {
-                const pr = racks[code] || null;
+                const r = pr[code] || null;
                 const n = notion.rack[code] != null ? notion.rack[code] : null;
                 const nCrit = isCrit('notion', n);
-                const plcStatus = !pr ? null : pr.ko === pr.total && pr.total > 0 ? 'ko' : pr.ko > 0 ? 'partiel' : 'ok';
-                if (pr && n != null) compared++;
+                const pKo = !!r && r.state === 'KO';
+                const lockers = [...new Set([...(r && r.locker > 0 ? [r.locker] : []), ...(byLocker[code] || [])])].sort((a, b) => a - b);
+                const fp = !!r && r.state === 'FP' && lockers.length > 0;
+                if (r && n != null) compared++;
                 let kind = null, reason = '';
-                if (nCrit && plcStatus !== 'ko') {
+                if (fp) {
+                    kind = 'fp';
+                    reason = lockers.map((l) => `Casier #${l} rangé dans un rack FP (Fermeture Porte)`).join(' · ');
+                } else if (nCrit && !pKo) {
                     kind = 'nk';
-                    reason = !pr ? 'Notion critique, rack introuvable au PLC' : plcStatus === 'partiel' ? `Notion ${n} · AUTOMATE : ${pr.ko}/${pr.total} sous-casiers KO seulement` : `Notion ${n} · AUTOMATE : aucun sous-casier KO`;
-                } else if (!nCrit && plcStatus === 'ko') {
+                    reason = !r ? 'Notion critique, rack introuvable au PLC' : `Notion ${n} · AUTOMATE : ${r.state || 'état vide'}`;
+                } else if (!nCrit && pKo) {
                     kind = 'pk';
-                    reason = `AUTOMATE : ${pr.ko}/${pr.total} sous-casiers KO · Notion ${n == null ? 'non trouvé' : n}`;
+                    reason = `AUTOMATE : KO · Notion ${n == null ? 'non trouvé' : n}`;
                 }
-                if (kind) items.push({ code, notion: n, plcStatus, ko: pr ? pr.ko : 0, total: pr ? pr.total : 0, lockers: pr ? pr.lockers.sort((a, b) => a - b) : [], kind, reason });
+                const row = { code, alias: rackAlias(code), notion: n, plcState: r ? r.state : null, area: r ? r.area : '', lockers, kind, reason };
+                all.push(row);
+                if (kind) items.push(row);
             });
-            items.sort((a, b) => a.code.localeCompare(b.code, 'fr', { numeric: true }));
-            return { items, compared, plcRacks: Object.keys(racks).length, notionRacks: Object.keys(notion.rack).length };
+            const cmp = (a, b) => a.code.localeCompare(b.code, 'fr', { numeric: true });
+            items.sort(cmp); all.sort(cmp);
+            return { items, all, compared, plcRacks: Object.keys(pr).length, notionRacks: Object.keys(notion.rack).length };
         }
-        const rkSnap = (a) => `${a.notion}|${a.plcStatus}|${a.ko}/${a.total}`;
+        const rkSnap = (a) => `${a.notion}|${a.plcState}|${a.lockers.join(',')}`;
         const incKey = (a) => `${a.src}|${a.ref}|${a.title}`;
         // </core>
 
@@ -787,6 +844,65 @@
             );
         }
 
+        const RACK_ST = { EP: ['Plein', 'bg-slate-50 text-slate-600 ring-slate-200 dark:bg-slate-800/60 dark:text-slate-300 dark:ring-slate-700'], EL: ['Vide', 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30'], KO: ['KO', 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30'], FP: ['FP', 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30'] };
+        const RackStateBadge = ({ st }) => {
+            const [l, cls] = RACK_ST[st] || [st || '—', 'bg-slate-50 text-slate-600 ring-slate-200'];
+            return <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-semibold ring-1 ring-inset ${cls}`}>{st ? `${st} · ${l}` : l}</span>;
+        };
+
+        function InvPanel({ rows, machine, showToast }) {
+            const [q, setQ] = useState('');
+            const [f, setF] = useState('all');
+            const list = useMemo(() => {
+                const t = q.trim().toLowerCase();
+                return rows.filter((r) => (f === 'all' || (f === 'c' ? r.t === 'c' : r.t === 'r')) && (!t || r.label.toLowerCase().includes(t) || (r.rack || '').toLowerCase().includes(t) || (r.locker || '').toLowerCase().includes(t)));
+            }, [rows, q, f]);
+            const nC = rows.filter((r) => r.t === 'c').length, nR = rows.length - nC;
+            const exportCsv = () => {
+                const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+                downloadFile(`inventaire_machine${machine}_${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + [['Type', 'Identifiant', 'WEB', 'NOTION', 'AUTOMATE', 'Rack / Casier', 'Anomalie'].map(esc).join(';'), ...list.map((r) => [r.t === 'c' ? 'Casier' : 'Rack', r.label, r.web, r.notion, r.plc, r.t === 'c' ? r.rack : r.locker, r.ano ? 'oui' : ''].map(esc).join(';'))].join('\r\n'), 'text/csv;charset=utf-8');
+                showToast(`${list.length} lignes exportées`);
+            };
+            const chips = [{ k: 'all', l: 'Tout', n: rows.length }, { k: 'c', l: 'Casiers', n: nC }, { k: 'r', l: 'Racks', n: nR }];
+            return (
+                <div className="space-y-4 pop">
+                    <div className={`${CARD} overflow-hidden`}>
+                        <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                            <div className="flex flex-wrap gap-2">
+                                {chips.map((c) => <button key={c.k} onClick={() => setF(c.k)} className={`px-3 py-1 rounded-full text-xs font-medium border transition ${f === c.k ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`}>{c.l} <span className="opacity-70 tnum">{c.n}</span></button>)}
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <div className="relative flex-1 md:w-60"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Casier, rack…" className={`${inputCls} pl-9`} /></div>
+                                <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="download" className="w-4 h-4" />CSV</button>
+                            </div>
+                        </div>
+                        <div className="overflow-auto max-h-[68vh] thin-scroll">
+                            <table className="w-full text-sm text-left">
+                                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                    <tr>{['Type', 'Identifiant', 'WEB', 'NOTION', 'AUTOMATE', 'Rack / Casier', ''].map((h, i) => <th key={i} className="px-4 py-3 font-semibold uppercase tracking-wide text-[11px]">{h}</th>)}</tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {list.map((r) => (
+                                        <tr key={r.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                            <td className="px-4 py-2 text-xs text-slate-500">{r.t === 'c' ? 'Casier' : 'Rack'}</td>
+                                            <td className="px-4 py-2 font-bold font-mono">{r.label}</td>
+                                            <td className="px-4 py-2 text-xs">{r.t === 'c' ? (r.web || '—') : '—'}</td>
+                                            <td className="px-4 py-2 text-xs">{r.notion || '—'}</td>
+                                            <td className="px-4 py-2 text-xs">{r.t === 'r' ? <RackStateBadge st={r.plc} /> : (r.plc || '—')}</td>
+                                            <td className="px-4 py-2 text-xs font-mono text-slate-500">{(r.t === 'c' ? r.rack : r.locker) || '—'}</td>
+                                            <td className="px-4 py-2">{r.ano && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300">Anomalie</span>}</td>
+                                        </tr>
+                                    ))}
+                                    {list.length === 0 && <tr><td colSpan="7" className="text-center py-10 text-slate-500">Aucune ligne.</td></tr>}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
         function RackPanel({ rk, machine, vmap, onValidate, onReopen, onEdit, showToast }) {
             const [q, setQ] = useState('');
             const [f, setF] = useState('all');
@@ -799,28 +915,29 @@
             const rows = useMemo(() => (showingDone ? done : active).filter((a) => {
                 if (f === 'nk' && a.kind !== 'nk') return false;
                 if (f === 'pk' && a.kind !== 'pk') return false;
+                if (f === 'fp' && a.kind !== 'fp') return false;
                 const t = q.trim().toLowerCase();
                 return !t || a.code.toLowerCase().includes(t) || a.lockers.some((l) => String(l).includes(t));
             }), [active, done, q, f]);
             useEffect(() => { setSel(new Set()); }, [f, q, rk]);
             const nNk = active.filter((a) => a.kind === 'nk').length;
-            const nPk = active.length - nNk;
+            const nFp = active.filter((a) => a.kind === 'fp').length;
+            const nPk = active.length - nNk - nFp;
             const selRows = rows.filter((a) => sel.has(a.code));
             const allSel = rows.length > 0 && rows.every((a) => sel.has(a.code));
             const toggle = (k) => setSel((s0) => { const n = new Set(s0); n.has(k) ? n.delete(k) : n.add(k); return n; });
             const fmtTs = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
             const exportCsv = () => {
                 const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
-                const lines = rows.map((a) => [a.code, a.notion || 'non trouvé', a.plcStatus ? `${a.ko}/${a.total} KO` : 'absent', a.lockers.join(' '), a.reason].map(esc).join(';'));
+                const lines = rows.map((a) => [rackLabel(a.code), a.notion || 'non trouvé', a.plcState == null ? 'absent' : a.plcState, a.lockers.join(' '), a.reason].map(esc).join(';'));
                 downloadFile(`racks_machine${machine}_${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + [['Rack', 'NOTION', 'AUTOMATE', 'Casiers AUTOMATE', 'Écart'].map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
                 showToast(`${rows.length} racks exportés`);
             };
-            const chips = [{ k: 'all', l: 'À traiter', n: active.length }, { k: 'nk', l: 'Notion critique · AUTOMATE non KO', n: nNk }, { k: 'pk', l: 'AUTOMATE tout KO · Notion non critique', n: nPk }, ...(done.length ? [{ k: 'validated', l: 'Validés', n: done.length }] : [])];
+            const chips = [{ k: 'all', l: 'À traiter', n: active.length }, { k: 'nk', l: 'Notion critique · AUTOMATE non KO', n: nNk }, { k: 'pk', l: 'AUTOMATE KO · Notion non critique', n: nPk }, { k: 'fp', l: 'Casier dans un rack FP', n: nFp }, ...(done.length ? [{ k: 'validated', l: 'Validés', n: done.length }] : [])];
             const act = 'inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition';
             const plcBadge = (a) => {
-                if (!a.plcStatus) return <span className="inline-flex px-2 py-0.5 rounded-md text-xs text-slate-400 border border-dashed border-slate-300 dark:border-slate-700">absent du PLC</span>;
-                const cls = a.plcStatus === 'ko' ? 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30' : a.plcStatus === 'partiel' ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30' : 'bg-slate-50 text-slate-600 ring-slate-200 dark:bg-slate-800/60 dark:text-slate-300 dark:ring-slate-700';
-                return <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-semibold ring-1 ring-inset tnum ${cls}`}>{a.ko}/{a.total} KO</span>;
+                if (a.plcState == null) return <span className="inline-flex px-2 py-0.5 rounded-md text-xs text-slate-400 border border-dashed border-slate-300 dark:border-slate-700">absent du PLC</span>;
+                return <RackStateBadge st={a.plcState} />;
             };
             return (
                 <div className="space-y-4 pop">
@@ -828,9 +945,10 @@
                         <Kpi label="Racks à traiter" value={active.length} tone={active.length ? 'bad' : 'good'} sub={done.length ? `${done.length} validé(s) · NOTION ≠ AUTOMATE` : 'NOTION ≠ AUTOMATE'} />
                         <Kpi label="Racks comparés" value={rk.compared} sub={`${rk.notionRacks} dans Notion · ${rk.plcRacks} au PLC`} />
                         <Kpi label="Notion critique · AUTOMATE non KO" value={nNk} />
-                        <Kpi label="AUTOMATE tout KO · Notion non critique" value={nPk} />
+                        <Kpi label="AUTOMATE KO · Notion non critique" value={nPk} />
+                        <Kpi label="Casiers dans un rack FP" value={nFp} tone={nFp ? 'bad' : 'good'} />
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 px-1">Un rack est comparé entre NOTION (état du rack : KO, DEAD, Sacrifice = critique) et AUTOMATE (sous-casiers KO parmi les casiers du rack). Le rack noté dans le WEB est ignoré.</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 px-1">Un rack est comparé entre NOTION (état du rack : KO, DEAD, Sacrifice = critique) et AUTOMATE (bkRack : EP/EL = sain, KO = critique, FP = Fermeture Porte, anormal si un casier y est rangé). Le rack noté dans le WEB est ignoré.</p>
                     <div className={`${CARD} overflow-hidden`}>
                         {rk.items.length === 0 ? (
                             <div className="py-14 text-center">
@@ -886,7 +1004,7 @@
                                                     <td className="pl-4 pr-0 py-2.5"><input type="checkbox" checked={sel.has(a.code)} onChange={() => toggle(a.code)} aria-label={`Sélectionner rack ${a.code}`} className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></td>
                                                     <td className="px-4 py-2.5">
                                                         <div className="flex items-center gap-2">
-                                                            <span className="font-bold font-mono">{a.code}</span>
+                                                            <span className="font-bold font-mono">{a.code}{a.alias && <span className="font-normal text-slate-400"> ({a.alias})</span>}</span>
                                                             {isChanged(a) && <span title="Les états ont changé depuis la validation" className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">Modifié</span>}
                                                         </div>
                                                         {showingDone && vmap[a.code] && <div className="text-[10px] text-slate-400 tnum">validé le {fmtTs(vmap[a.code].ts)}</div>}
@@ -1194,8 +1312,63 @@
         /* =====================================================================
            APPLICATION
            ===================================================================== */
+        const REPORT_SECTIONS = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d\u2019occupation'], ['incoh', 'Incohérences']];
+        function ReportModal({ entry, onClose, onDelete }) {
+            const [show, setShow] = useState('all');
+            const rep = entry.report;
+            const fmt = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+            const when = new Date(entry.ts).toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'short' });
+            return (
+                <Modal title={`Rapport d'analyse · ${entry.machineName || 'Machine ' + entry.machine}`} onClose={onClose} wide>
+                    <p className="text-sm text-slate-500 dark:text-slate-400 mb-3">Analyse lancée le <b className="text-slate-700 dark:text-slate-200">{when}</b>{entry.total != null ? ` · ${entry.total} sous-casiers croisés` : ''}</p>
+                    {!rep ? (
+                        <p className="text-sm text-slate-600 dark:text-slate-300">Cette analyse date d'avant les rapports : seul le décompte est conservé ({entry.count} erreur(s) sur les casiers).</p>
+                    ) : (
+                        <div className="space-y-4">
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                                {REPORT_SECTIONS.map(([k, l]) => {
+                                    const list = rep[k] || [], d = list.filter((x) => x.v).length;
+                                    return (
+                                        <div key={k} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+                                            <div className="text-[11px] uppercase tracking-wide text-slate-400 font-semibold">{l}</div>
+                                            <div className="mt-1 text-sm"><b className={list.length - d > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'}>{list.length - d}</b> à traiter · <b className="text-emerald-600 dark:text-emerald-400">{d}</b> validé(s)</div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <div className="flex gap-2">
+                                {[['all', 'Tout'], ['todo', 'À traiter'], ['done', 'Validés']].map(([k, l]) => <button key={k} onClick={() => setShow(k)} className={`px-3 py-1 rounded-full text-xs font-medium border transition ${show === k ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}>{l}</button>)}
+                            </div>
+                            <div className="max-h-[50vh] overflow-y-auto thin-scroll space-y-4 pr-1">
+                                {REPORT_SECTIONS.map(([k, l]) => {
+                                    const list = (rep[k] || []).filter((x) => show === 'all' || (show === 'done' ? x.v : !x.v));
+                                    if (!list.length) return null;
+                                    return (
+                                        <div key={k}>
+                                            <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">{l} <span className="opacity-60">{list.length}</span></h4>
+                                            <ul className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
+                                                {list.map((x, i) => (
+                                                    <li key={i} className="flex items-start gap-3 px-3 py-2 text-sm">
+                                                        <span className="font-mono font-bold shrink-0 min-w-[4.5rem]">{x.l}</span>
+                                                        <span className="flex-1 text-xs text-slate-600 dark:text-slate-300">{x.d}</span>
+                                                        {x.v ? <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300">Validé le {fmt(x.v)}</span> : <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-300">À traiter</span>}
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+                    <div className="mt-4 flex justify-end">
+                        <button onClick={() => onDelete(entry.ts)} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium text-red-600 border border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" />Supprimer cette analyse</button>
+                    </div>
+                </Modal>
+            );
+        }
+
         function App() {
-            const [machineId, setMachineId] = useState(() => store.get('sync_machine') || '1');
             const [webData, setWebData] = useState(() => store.get('sync_web') || '');
             const [notionData, setNotionData] = useState(() => store.get('sync_notion') || '');
             const [plcData, setPlcData] = useState(() => store.get('sync_plc') || '');
@@ -1220,11 +1393,14 @@
             const [importOpen, setImportOpen] = useState(false);
             const [sites, setSites] = useState(() => { try { return JSON.parse(store.get('sync_sites') || '[]') || []; } catch (e) { return []; } });
             const [siteId, setSiteId] = useState(() => store.get('sync_site') || '');
+            const machineKey = siteId || 'none';
+            const machineName = (sites.find((x) => x.id === siteId) || {}).name || (siteId ? 'Site inconnu' : 'Sans machine');
+            const machineFile = machineName.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'machine';
+            const [reportTs, setReportTs] = useState(null);
 
             useEffect(() => { store.set('sync_web', webData); }, [webData]);
             useEffect(() => { store.set('sync_notion', notionData); }, [notionData]);
             useEffect(() => { store.set('sync_plc', plcData); }, [plcData]);
-            useEffect(() => { store.set('sync_machine', machineId); }, [machineId]);
             useEffect(() => {
                 store.set('sync_theme', theme);
                 document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -1241,15 +1417,15 @@
             const persistValidated = (next) => { validatedRef.current = next; setValidated(next); store.set('sync_validated', JSON.stringify(next)); };
 
             // Parsing en direct : les statuts des 3 sources se mettent à jour pendant la saisie
-            const webP = useMemo(() => parseWeb(webData, machineId), [webData, machineId]);
+            const webP = useMemo(() => parseWeb(webData, ''), [webData]);
             const notionP = useMemo(() => parseNotion(notionData), [notionData]);
             const plcP = useMemo(() => parsePlc(plcData), [plcData]);
 
             const webStatus = !webData.trim() ? { tone: 'idle', label: 'En attente', detail: 'Collez le JSON ou déposez un fichier' }
                 : webP.pages === 0 ? { tone: 'err', label: 'Illisible', detail: 'JSON invalide' }
-                    : webP.count === 0 ? { tone: 'err', label: '0 casier', detail: `Aucun casier pour la machine ${machineId} (détectées : ${webP.machines.join(', ') || '—'})`, action: webP.machines.length === 1 ? { label: `Utiliser la machine ${webP.machines[0]}`, run: () => setMachineId(webP.machines[0]) } : null }
+                    : webP.count === 0 ? { tone: 'err', label: '0 casier', detail: 'Aucun casier exploitable dans ce JSON' }
                         : webP.partial ? { tone: 'warn', label: `${webP.count} casiers`, detail: `Export partiel : ${webP.partial.got}/${webP.partial.total} casiers collés (toutes machines) — récupérez les autres pages` }
-                            : { tone: 'ok', label: `${webP.count} casiers`, detail: `Machine ${machineId}${webP.machines.length > 1 ? ` · autres : ${webP.machines.filter((m) => m !== String(machineId)).join(', ')}` : ''}${webP.pages > 1 ? ` · ${webP.pages} pages` : ''}` };
+                            : { tone: 'ok', label: `${webP.count} casiers`, detail: `${machineName}${webP.machines.length > 1 ? ` · attention : ${webP.machines.length} machines dans l'export (${webP.machines.join(', ')})` : ''}${webP.pages > 1 ? ` · ${webP.pages} pages` : ''}` };
 
             const notionStatus = !notionData.trim() ? { tone: 'idle', label: 'En attente', detail: 'Collez le CSV ou déposez un fichier' }
                 : notionP.count === 0 ? { tone: 'err', label: 'Illisible', detail: 'Aucune ligne « Casier N » ou « Rack N »' }
@@ -1260,7 +1436,7 @@
                     : { tone: 'ok', label: `${plcP.count} sous-casiers`, detail: `${plcP.lockers} casiers${plcP.exportDate ? ` · export du ${plcP.exportDate}` : ''}` };
 
             const readyCount = [webStatus, notionStatus, plcStatus].filter((s) => s.tone === 'ok' || s.tone === 'warn').length;
-            const signature = `${hashStr(webData)}|${hashStr(notionData)}|${hashStr(plcData)}|${machineId}`;
+            const signature = `${hashStr(webData)}|${hashStr(notionData)}|${hashStr(plcData)}|${machineKey}`;
 
             const notionValid = !!(notionStore && notionStore.csv === notionData && notionStore.pages && notionStore.pages.length);
             const saveNotionStore = (pages, site) => {
@@ -1298,40 +1474,76 @@
                 const occ = compareOccupancy(webP, plcP);
                 const inc = audit(webP, plcP, notionP);
                 const rk = compareRacks(plcP, notionP);
-                const prev = history.find((h) => String(h.machine) === String(machineId) && Array.isArray(h.ids));
+                const prev = history.find((h) => String(h.machine) === String(machineKey) && Array.isArray(h.ids));
                 const prevSet = new Set(prev ? prev.ids : []);
                 const curSet = new Set(r.anomalies.map((a) => a.id));
                 const newIds = new Set(prev ? r.anomalies.filter((a) => !prevSet.has(a.id)).map((a) => a.id) : []);
                 const resolved = prev ? [...prevSet].filter((i) => !curSet.has(i)).length : null;
                 const now = new Date();
                 // une validation disparaît quand l'anomalie n'existe plus (corrigée) : si elle revient, elle sera à retraiter
-                const mKey = String(machineId);
+                const mKey = String(machineKey);
                 const oldM = validatedRef.current[mKey] || {};
                 const keepM = {};
                 r.anomalies.forEach((a) => { if (oldM[a.id]) keepM[a.id] = oldM[a.id]; });
                 if (Object.keys(oldM).length !== Object.keys(keepM).length) persistValidated({ ...validatedRef.current, [mKey]: keepM });
-                const oKey = 'occ:' + machineId;
+                const oKey = 'occ:' + machineKey;
                 const oldO = validatedRef.current[oKey] || {};
                 const keepO = {};
                 occ.items.forEach((a) => { if (oldO[a.id]) keepO[a.id] = oldO[a.id]; });
                 if (Object.keys(oldO).length !== Object.keys(keepO).length) persistValidated({ ...validatedRef.current, [oKey]: keepO });
-                const rKey = 'rack:' + machineId;
+                const rKey = 'rack:' + machineKey;
                 const oldR = validatedRef.current[rKey] || {};
                 const keepR = {};
                 rk.items.forEach((a) => { if (oldR[a.code]) keepR[a.code] = oldR[a.code]; });
                 if (Object.keys(oldR).length !== Object.keys(keepR).length) persistValidated({ ...validatedRef.current, [rKey]: keepR });
-                const iKey = 'inc:' + machineId;
+                const iKey = 'inc:' + machineKey;
                 const oldI = validatedRef.current[iKey] || {};
                 const keepI = {};
                 inc.items.forEach((a) => { if (oldI[incKey(a)]) keepI[incKey(a)] = oldI[incKey(a)]; });
                 if (Object.keys(oldI).length !== Object.keys(keepI).length) persistValidated({ ...validatedRef.current, [iKey]: keepI });
                 const activeCount = r.anomalies.filter((a) => !(keepM[a.id] && keepM[a.id].snap === vKey(a))).length;
-                setResult({ ...r, occ, inc, rk, newIds, resolved, hasPrev: !!prev, ranAt: now.toLocaleString('fr-FR'), machine: machineId, webPartial: webP.partial, sig: signature, sources: readyCount });
+                setResult({ ...r, occ, inc, rk, newIds, resolved, hasPrev: !!prev, ranAt: now.toLocaleString('fr-FR'), machine: machineKey, machineName, machineFile, ts: now.getTime(), webPartial: webP.partial, sig: signature, sources: readyCount });
                 setSearch(''); setFilter('all');
-                const entry = { date: now.toLocaleString('fr-FR'), ts: now.getTime(), machine: machineId, count: activeCount, total: r.total, ids: r.anomalies.map((a) => a.id) };
-                const next = [entry, ...history].slice(0, 20);
+                const entry = { date: now.toLocaleString('fr-FR'), ts: now.getTime(), machine: machineKey, machineName, count: activeCount, total: r.total, ids: r.anomalies.map((a) => a.id), report: buildReport(r, occ, inc, rk, { m: keepM, o: keepO, r: keepR, i: keepI }) };
+                const next = [entry, ...history].slice(0, 30);
                 setHistory(next);
                 store.set('sync_history', JSON.stringify(next));
+            };
+
+            const pad4r = (n) => String(n).padStart(4, '0');
+            const buildReport = (r, occ, inc, rk, vm) => {
+                const dn = (map, k, snap) => { const v = map[k]; return v && v.snap === snap ? v.ts : 0; };
+                return {
+                    pannes: r.anomalies.map((a) => ({ k: a.id, s: vKey(a), l: '#' + pad4r(a.id), d: `WEB ${a.web || '—'} · NOTION ${a.notion || '—'} · AUTOMATE ${a.plc || '—'}`, v: dn(vm.m, a.id, vKey(a)) })),
+                    racks: rk.items.map((a) => ({ k: a.code, s: rkSnap(a), l: rackLabel(a.code), d: a.reason, v: dn(vm.r, a.code, rkSnap(a)) })),
+                    ecarts: occ.items.map((a) => ({ k: a.id, s: `${a.web}|${a.plc}`, l: '#' + pad4r(a.id), d: `WEB ${a.web} (${a.webOcc}) ≠ AUTOMATE ${a.plc} (${a.plcOcc})`, v: dn(vm.o, a.id, `${a.web}|${a.plc}`) })),
+                    incoh: inc.items.map((a) => ({ k: incKey(a), s: a.detail, l: `${a.src} · ${a.ref}`, d: a.detail ? `${a.title} — ${a.detail}` : a.title, v: dn(vm.i, incKey(a), a.detail) }))
+                };
+            };
+            const SECV = { pannes: 'm', racks: 'r', ecarts: 'o', incoh: 'i' };
+            useEffect(() => {
+                if (!result) return;
+                const mk = String(result.machine);
+                const vm = { m: validated[mk] || {}, o: validated['occ:' + mk] || {}, r: validated['rack:' + mk] || {}, i: validated['inc:' + mk] || {} };
+                setHistory((h) => {
+                    let changed = false;
+                    const n = h.map((e) => {
+                        if (e.ts !== result.ts || !e.report) return e;
+                        const rep = {}; let c2 = false;
+                        Object.keys(e.report).forEach((sec) => { rep[sec] = e.report[sec].map((it) => { const v = vm[SECV[sec]][it.k]; const nv = v && v.snap === it.s ? v.ts : 0; if (nv !== it.v) { c2 = true; return { ...it, v: nv }; } return it; }); });
+                        if (!c2) return e;
+                        changed = true; return { ...e, report: rep };
+                    });
+                    if (changed) store.set('sync_history', JSON.stringify(n));
+                    return changed ? n : h;
+                });
+            }, [validated, result]);
+            const deleteEntry = (ts) => {
+                const before = history;
+                const n = history.filter((e) => e.ts !== ts);
+                setHistory(n); store.set('sync_history', JSON.stringify(n));
+                if (reportTs === ts) setReportTs(null);
+                showToast('Analyse supprimée de l\u2019historique', () => { setHistory(before); store.set('sync_history', JSON.stringify(before)); setToast(null); });
             };
 
             const occKey = result ? 'occ:' + result.machine : '';
@@ -1367,10 +1579,20 @@
                 showToast(`${list.length} incohérence(s) ${on ? 'validée(s)' : 'rouverte(s)'}`, () => { persistValidated({ ...validatedRef.current, [incMapKey]: prevM }); setToast(null); });
             };
 
-            const clearHistory = () => { setHistory([]); store.del('sync_history'); };
 
             const vmap = result ? (validated[String(result.machine)] || {}) : {};
             const isChanged = (a) => !!vmap[a.id] && vmap[a.id].snap !== vKey(a);
+
+            const invRows = useMemo(() => {
+                if (!result) return [];
+                const fpL = new Set();
+                result.rk.items.forEach((a) => { if (a.kind === 'fp') a.lockers.forEach((l) => fpL.add(l)); });
+                const c = (result.all || []).map((r) => ({ t: 'c', key: 'c' + r.id, sort: r.id, label: '#' + String(r.id).padStart(4, '0'), web: r.web, notion: r.notion, plc: r.plc, rack: r.rack ? rackLabel(r.rack) : '', ano: r.anomaly || fpL.has(r.locker) }));
+                const k = result.rk.all.filter((r) => r.plcState != null || r.notion != null).map((r) => ({ t: 'r', key: 'r' + r.code, sort: 0, label: r.alias ? `${r.code} (${r.alias})` : r.code, code: r.code, notion: r.notion, plc: r.plcState, locker: r.lockers.join(' · '), ano: !!r.kind }));
+                c.sort((x, y) => x.sort - y.sort);
+                k.sort((x, y) => x.code.localeCompare(y.code, 'fr', { numeric: true }));
+                return [...c, ...k];
+            }, [result]);
 
             // active = à traiter ; done = validées (et inchangées depuis)
             const view = useMemo(() => {
@@ -1439,7 +1661,7 @@
                 const head = ['ID', 'Casier', 'Sous-casier', 'Rack', 'WEB', 'NOTION', 'AUTOMATE', 'Systemes en alerte', 'Commentaire WEB'];
                 const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
                 const lines = rows.map((a) => [a.id, a.locker, a.sub, a.rack, a.web || 'non trouvé', a.notion || 'non trouvé', a.plc || 'non trouvé', SYSTEMS.filter((s) => a.flags[s]).map((s) => SYS_LABEL[s]).join(' + '), a.comment].map(esc).join(';'));
-                downloadFile(`anomalies_machine${result.machine}_${new Date().toISOString().slice(0, 10)}.csv`, '﻿' + [head.map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
+                downloadFile(`anomalies_${result.machineFile}_${new Date().toISOString().slice(0, 10)}.csv`, '﻿' + [head.map(esc).join(';'), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
                 showToast(`${rows.length} anomalies exportées`);
             };
 
@@ -1480,11 +1702,18 @@
                                 </div>
                             </div>
                             <div className="flex items-center gap-2 md:gap-3">
-                                <label className="flex items-center rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-                                    <span className="px-3 py-2 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700">Machine</span>
-                                    <input type="number" min="0" value={machineId} onChange={(e) => setMachineId(e.target.value)}
-                                        className="w-16 px-2 py-2 text-center font-bold bg-transparent focus:outline-none tnum" />
-                                </label>
+                                {sites.length === 0 ? (
+                                    <button onClick={() => setImportOpen(true)} className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-sm font-medium border border-dashed border-slate-300 dark:border-slate-600 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition">Charger les machines</button>
+                                ) : (
+                                    <label className="flex items-center rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                        <span className="px-3 py-2 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700">Machine</span>
+                                        <select value={siteId} onChange={(e) => { const v = e.target.value; setSiteId(v); store.set('sync_site', v); const nm = (sites.find((x) => x.id === v) || {}).name; if (nm && notionStore && notionStore.site && notionStore.site !== nm) showToast(`Notion contient « ${notionStore.site} » : réimportez pour ${nm}`); }}
+                                            className="max-w-[11rem] px-2 py-2 font-bold bg-transparent focus:outline-none cursor-pointer">
+                                            <option value="">Choisir…</option>
+                                            {sites.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                                        </select>
+                                    </label>
+                                )}
                                 <button onClick={run}
                                     className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm text-white bg-gradient-to-br from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 shadow-md shadow-indigo-500/30 active:scale-[.98] transition">
                                     <Icon n="play" className="w-5 h-5" />Lancer l'analyse
@@ -1550,18 +1779,18 @@
                                         )}
 
                                         <div className="flex gap-1 p-1 rounded-xl bg-slate-200/60 dark:bg-slate-800/60 w-fit">
-                                            {[['pannes', 'Casiers', view.active.length], ['racks', 'Racks', result.rk.items.filter((a) => { const v = (validated[rkMapKey] || {})[a.code]; return !(v && v.snap === rkSnap(a)); }).length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length], ['incoh', 'Incohérences', result.inc.items.filter((a) => { const v = (validated[incMapKey] || {})[incKey(a)]; return !(v && v.snap === a.detail); }).length]].map(([k, l, n]) => (
+                                            {[['pannes', 'Casiers', view.active.length], ['racks', 'Racks', result.rk.items.filter((a) => { const v = (validated[rkMapKey] || {})[a.code]; return !(v && v.snap === rkSnap(a)); }).length], ['ecarts', 'Écarts d\u2019occupation', result.occ.items.filter((a) => { const v = (validated[occKey] || {})[a.id]; return !(v && v.snap === occSnap(a)); }).length], ['inv', 'Inventaire', invRows.length], ['incoh', 'Incohérences', result.inc.items.filter((a) => { const v = (validated[incMapKey] || {})[incKey(a)]; return !(v && v.snap === a.detail); }).length]].map(([k, l, n]) => (
                                                 <button key={k} onClick={() => setTab(k)} className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-sm font-semibold transition ${tab === k ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'}`}>
                                                     {l}<span className={`px-1.5 py-0.5 rounded-full text-[11px] tnum ${n ? (k === 'pannes' ? 'bg-red-100 text-red-600 dark:bg-red-500/15 dark:text-red-300' : k === 'incoh' ? 'bg-orange-100 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300') : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300'}`}>{n}</span>
                                                 </button>
                                             ))}
                                         </div>
 
-                                        {tab === 'racks' ? <RackPanel rk={result.rk} machine={result.machine} vmap={validated[rkMapKey] || {}} onValidate={(l) => markRack(l, true)} onReopen={(l) => markRack(l, false)} onEdit={(a) => setEditRow({ id: -1, locker: -1, sub: '', rack: a.code, title: `Rack ${a.code}` })} showToast={showToast} /> : tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machine} vmap={validated[incMapKey] || {}} onValidate={(l) => markInc(l, true)} onReopen={(l) => markInc(l, false)} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machine} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
+                                        {tab === 'inv' ? <InvPanel rows={invRows} machine={result.machineFile} showToast={showToast} /> : tab === 'racks' ? <RackPanel rk={result.rk} machine={result.machineFile} vmap={validated[rkMapKey] || {}} onValidate={(l) => markRack(l, true)} onReopen={(l) => markRack(l, false)} onEdit={(a) => setEditRow({ id: -1, locker: -1, sub: '', rack: a.code, title: `Rack ${rackLabel(a.code)}` })} showToast={showToast} /> : tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machineFile} vmap={validated[incMapKey] || {}} onValidate={(l) => markInc(l, true)} onReopen={(l) => markInc(l, false)} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machineFile} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
                                             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                                                 <Kpi label="À traiter" value={view.active.length} tone={view.active.length ? 'bad' : 'good'}
                                                     sub={(view.done.length ? `${view.done.length} validée(s) · ` : '') + (result.hasPrev ? `${result.newIds.size} nouvelle(s) · ${result.resolved} résolue(s) vs précédente` : 'Première analyse de cette machine')} />
-                                                <Kpi label="Sous-casiers croisés" value={result.total} sub={`Machine ${result.machine} · ${result.sources}/3 sources`} />
+                                                <Kpi label="Sous-casiers croisés" value={result.total} sub={`${result.machineName} · ${result.sources}/3 sources`} />
                                                 <Kpi label="Taux d'anomalie" value={result.total ? (view.active.length / result.total * 100).toFixed(1) + ' %' : '—'} tone={view.active.length ? 'bad' : 'good'} sub={`Analyse du ${result.ranAt}`} />
                                                 <Kpi label="Alertes par système">
                                                     <div className="space-y-1.5">
@@ -1687,9 +1916,6 @@
                             <aside className={`${CARD} flex flex-col xl:sticky xl:top-24 max-h-[560px]`}>
                                 <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
                                     <div className="flex items-center gap-2 font-semibold"><Icon n="clock" className="w-5 h-5 text-slate-400" />Historique</div>
-                                    {history.length > 0 && (
-                                        <button onClick={clearHistory} title="Vider l'historique" className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" /></button>
-                                    )}
                                 </div>
                                 <div className="p-3 overflow-y-auto thin-scroll flex-1">
                                     {history.length === 0 ? (
@@ -1699,12 +1925,16 @@
                                             {history.map((h, i) => {
                                                 const older = history.slice(i + 1).find((o) => String(o.machine) === String(h.machine));
                                                 const delta = older ? h.count - older.count : null;
-                                                const [d, t] = (h.date || '').split(' ');
+                                                const when = new Date(h.ts).toLocaleString('fr-FR', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+                                                const nDone = h.report ? Object.values(h.report).reduce((n, l) => n + l.filter((x) => x.v).length, 0) : 0;
                                                 return (
-                                                    <li key={i} className="p-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
-                                                        <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400"><span>{d}</span><span>{t}</span></div>
+                                                    <li key={h.ts} onClick={() => setReportTs(h.ts)} title="Ouvrir le rapport d'analyse" className="group p-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 hover:border-indigo-300 dark:hover:border-indigo-500/50 cursor-pointer transition">
+                                                        <div className="flex items-start justify-between gap-2">
+                                                            <div className="text-xs font-medium text-slate-600 dark:text-slate-300 tnum">{when}</div>
+                                                            <button onClick={(e) => { e.stopPropagation(); deleteEntry(h.ts); }} title="Supprimer cette analyse" className="p-1 -m-1 rounded-md text-slate-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" /></button>
+                                                        </div>
                                                         <div className="mt-1.5 flex items-center justify-between">
-                                                            <span className="font-semibold text-sm">Machine {h.machine}</span>
+                                                            <span className="font-semibold text-sm truncate">{h.machineName || 'Machine ' + h.machine}</span>
                                                             <span className="flex items-center gap-2">
                                                                 {delta != null && delta !== 0 && (
                                                                     <span className={`text-xs font-semibold tnum ${delta > 0 ? 'text-red-500' : 'text-emerald-500'}`}>{delta > 0 ? '+' : ''}{delta}</span>
@@ -1714,7 +1944,7 @@
                                                                 </span>
                                                             </span>
                                                         </div>
-                                                        {h.total != null && <div className="mt-1 text-[11px] text-slate-400">sur {h.total} sous-casiers</div>}
+                                                        <div className="mt-1 text-[11px] text-slate-400">{h.total != null ? `sur ${h.total} sous-casiers` : ''}{nDone > 0 ? ` · ${nDone} validée(s)` : ''}</div>
                                                     </li>
                                                 );
                                             })}
@@ -1725,6 +1955,7 @@
                         </section>
                     </main>
 
+                    {reportTs && history.find((e) => e.ts === reportTs) && <ReportModal entry={history.find((e) => e.ts === reportTs)} onClose={() => setReportTs(null)} onDelete={deleteEntry} />}
                     {settingsOpen && <SettingsModal cfg={cfg} onClose={() => setSettingsOpen(false)} onSave={(c) => { setCfg(c); store.set('sync_relay', JSON.stringify(c)); setSettingsOpen(false); showToast('Réglages enregistrés'); }} />}
                     {importOpen && <ImportModal cfg={cfg} sites={sites} siteId={siteId} busy={importing} loadSites={loadSites} onImport={importNotion} onSettings={() => { setImportOpen(false); setSettingsOpen(true); }} onClose={() => setImportOpen(false)} />}
                     {editRow && <NotionEditModal row={editRow} pages={notionStore && notionStore.pages} valid={notionValid} onApply={applyNotion} onClose={() => setEditRow(null)} />}
