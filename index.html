@@ -716,7 +716,7 @@
         }
 
         const Modal = ({ title, onClose, children, wide }) => (
-            <div className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-[10vh] bg-slate-900/50 backdrop-blur-sm" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+            <div className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-[6vh] bg-slate-900/50 backdrop-blur-sm overflow-y-auto" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
                 <div className={`pop w-full ${wide ? 'max-w-2xl' : 'max-w-lg'} ${CARD} p-0 overflow-hidden`}>
                     <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
                         <h3 className="font-bold">{title}</h3>
@@ -1312,8 +1312,133 @@
         /* =====================================================================
            APPLICATION
            ===================================================================== */
+        // ---- Export du rapport : rendu canvas (sans bibliothèque) -> PNG, ou PDF construit à la main (pages JPEG)
+        function renderReportPages(entry, show, exportedAt, pageH) {
+            const W = 1000, M = 40, FOOT = 36;
+            const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', MONO = 'ui-monospace, Menlo, Consolas, monospace';
+            const mc = document.createElement('canvas').getContext('2d');
+            const wrap = (text, maxW, font) => {
+                mc.font = font;
+                const out = []; let line = '';
+                String(text || '').split(/\s+/).forEach((w) => {
+                    const t = line ? line + ' ' + w : w;
+                    if (mc.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t;
+                });
+                if (line) out.push(line);
+                return out.length ? out : [''];
+            };
+            const fmt = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+            const rep = entry.report || {};
+            const blocks = [];
+            const when = new Date(entry.ts).toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'short' });
+            blocks.push({
+                h: 96, draw: (c, y) => {
+                    c.fillStyle = '#4f46e5'; c.font = `700 24px ${SANS}`; c.fillText(`Rapport d'analyse · ${entry.machineName || 'Machine ' + entry.machine}`, M, y + 28);
+                    c.fillStyle = '#334155'; c.font = `400 14px ${SANS}`;
+                    c.fillText(`Analyse lancée le ${when}${entry.total != null ? ` · ${entry.total} sous-casiers croisés` : ''}`, M, y + 54);
+                    c.fillStyle = '#0f172a'; c.font = `700 14px ${SANS}`; c.fillText(`Exporté le ${exportedAt}`, M, y + 76);
+                }
+            });
+            const secs = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d’occupation'], ['incoh', 'Incohérences']];
+            const bw = (W - 2 * M - 30) / 4;
+            blocks.push({
+                h: 84, draw: (c, y) => {
+                    secs.forEach(([k, l], i) => {
+                        const list = rep[k] || [], d = list.filter((x) => x.v).length, x0 = M + i * (bw + 10);
+                        c.strokeStyle = '#cbd5e1'; c.lineWidth = 1; c.strokeRect(x0, y, bw, 70);
+                        c.fillStyle = '#64748b'; c.font = `700 11px ${SANS}`; c.fillText(l.toUpperCase(), x0 + 10, y + 22);
+                        c.fillStyle = list.length - d > 0 ? '#dc2626' : '#059669'; c.font = `700 22px ${SANS}`; c.fillText(String(list.length - d), x0 + 10, y + 50);
+                        c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; c.fillText(`à traiter · ${d} validé(s)`, x0 + 10 + c.measureText(String(list.length - d)).width * 1.7 + 6, y + 50);
+                    });
+                }
+            });
+            const flt = show === 'todo' ? 'Filtre : à traiter' : show === 'done' ? 'Filtre : validés' : '';
+            if (flt) blocks.push({ h: 24, draw: (c, y) => { c.fillStyle = '#64748b'; c.font = `italic 400 12px ${SANS}`; c.fillText(flt, M, y + 14); } });
+            const LW = 120, BW = 200, DW = W - 2 * M - LW - BW - 24;
+            secs.forEach(([k, l]) => {
+                const list = (rep[k] || []).filter((x) => show === 'all' || (show === 'done' ? x.v : !x.v));
+                if (!list.length) return;
+                blocks.push({ h: 34, keep: 44, draw: (c, y) => { c.fillStyle = '#475569'; c.font = `700 13px ${SANS}`; c.fillText(`${l.toUpperCase()}  (${list.length})`, M, y + 24); c.strokeStyle = '#e2e8f0'; c.beginPath(); c.moveTo(M, y + 30); c.lineTo(W - M, y + 30); c.stroke(); } });
+                list.forEach((x) => {
+                    const lines = wrap(x.d, DW, `400 12px ${SANS}`), lab = wrap(x.l, LW, `700 13px ${MONO}`);
+                    const n = Math.max(lines.length, lab.length);
+                    blocks.push({
+                        h: n * 17 + 12, draw: (c, y) => {
+                            c.fillStyle = '#0f172a'; c.font = `700 13px ${MONO}`; lab.forEach((t, i) => c.fillText(t, M, y + 16 + i * 17));
+                            c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; lines.forEach((t, i) => c.fillText(t, M + LW + 12, y + 16 + i * 17));
+                            const txt = x.v ? `Validé le ${fmt(x.v)}` : 'À traiter';
+                            c.font = `700 11px ${SANS}`; const tw = c.measureText(txt).width + 16, bx = W - M - tw;
+                            c.fillStyle = x.v ? '#d1fae5' : '#fee2e2'; c.fillRect(bx, y + 3, tw, 20);
+                            c.fillStyle = x.v ? '#047857' : '#b91c1c'; c.fillText(txt, bx + 8, y + 17);
+                            c.strokeStyle = '#f1f5f9'; c.beginPath(); c.moveTo(M, y + n * 17 + 11); c.lineTo(W - M, y + n * 17 + 11); c.stroke();
+                        }
+                    });
+                });
+            });
+            if (!blocks.some((b) => b.keep)) blocks.push({ h: 30, draw: (c, y) => { c.fillStyle = '#64748b'; c.font = `400 13px ${SANS}`; c.fillText('Aucun élément à afficher.', M, y + 20); } });
+            // pagination
+            const paged = isFinite(pageH), pages = [[]];
+            let y = M;
+            blocks.forEach((b) => {
+                if (paged && y + (b.keep || b.h) > pageH - FOOT - 10 && y > M) { pages.push([]); y = M; }
+                pages[pages.length - 1].push({ b, y }); y += b.h;
+            });
+            const contentH = paged ? pageH : y + M + FOOT;
+            const S = Math.min(2, 30000 / contentH);
+            return pages.map((items, pi) => {
+                const cv = document.createElement('canvas');
+                cv.width = Math.round(W * S); cv.height = Math.round(contentH * S);
+                const c = cv.getContext('2d');
+                c.scale(S, S); c.fillStyle = '#ffffff'; c.fillRect(0, 0, W, contentH);
+                items.forEach(({ b, y: yy }) => b.draw(c, yy));
+                c.fillStyle = '#94a3b8'; c.font = `400 11px ${SANS}`;
+                c.fillText(`Sync-Lockers · exporté le ${exportedAt}${paged ? ` · page ${pi + 1}/${pages.length}` : ''}`, M, contentH - 16);
+                return cv;
+            });
+        }
+        function buildPdf(canvases, wPt, hPt) {
+            const enc = new TextEncoder(), chunks = [], offs = [];
+            let len = 0;
+            const push = (d) => { const u = typeof d === 'string' ? enc.encode(d) : d; chunks.push(u); len += u.length; };
+            const obj = (n, fn) => { offs[n] = len; push(`${n} 0 obj\n`); fn(); push('\nendobj\n'); };
+            const n = canvases.length;
+            push('%PDF-1.4\n');
+            obj(1, () => push('<< /Type /Catalog /Pages 2 0 R >>'));
+            obj(2, () => push(`<< /Type /Pages /Count ${n} /Kids [${canvases.map((_, i) => `${3 + i * 3} 0 R`).join(' ')}] >>`));
+            canvases.forEach((cv, i) => {
+                const b64 = cv.toDataURL('image/jpeg', 0.92).split(',')[1], bin = atob(b64), jpg = new Uint8Array(bin.length);
+                for (let k = 0; k < bin.length; k++) jpg[k] = bin.charCodeAt(k);
+                const pg = 3 + i * 3, ct = pg + 1, im = pg + 2, content = `q ${wPt} 0 0 ${hPt} 0 0 cm /Im0 Do Q`;
+                obj(pg, () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${wPt} ${hPt}] /Resources << /XObject << /Im0 ${im} 0 R >> >> /Contents ${ct} 0 R >>`));
+                obj(ct, () => push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`));
+                obj(im, () => { push(`<< /Type /XObject /Subtype /Image /Width ${cv.width} /Height ${cv.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`); push(jpg); push('\nendstream'); });
+            });
+            const xref = len, total = 3 + n * 3;
+            push(`xref\n0 ${total}\n0000000000 65535 f \n`);
+            for (let i = 1; i < total; i++) push(String(offs[i]).padStart(10, '0') + ' 00000 n \n');
+            push(`trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+            return new Blob(chunks, { type: 'application/pdf' });
+        }
+        function exportReport(entry, show, machineFile, kind) {
+            const now = new Date();
+            const exportedAt = now.toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'medium' });
+            const z2 = (v) => String(v).padStart(2, '0');
+            const stamp = `${now.getFullYear()}${z2(now.getMonth() + 1)}${z2(now.getDate())}_${z2(now.getHours())}${z2(now.getMinutes())}`;
+            const base = `rapport_${machineFile}_${stamp}`;
+            const save = (blob, name) => { const u = URL.createObjectURL(blob), a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1500); };
+            if (kind === 'png') {
+                const [cv] = renderReportPages(entry, show, exportedAt, Infinity);
+                return new Promise((res) => cv.toBlob((b) => { save(b, base + '.png'); res(); }, 'image/png'));
+            }
+            const pages = renderReportPages(entry, show, exportedAt, 1414);
+            save(buildPdf(pages, 595, 842), base + '.pdf');
+            return Promise.resolve();
+        }
+
         const REPORT_SECTIONS = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d\u2019occupation'], ['incoh', 'Incohérences']];
-        function ReportModal({ entry, onClose, onDelete }) {
+        function ReportModal({ entry, machineFile, onClose, onDelete }) {
+            const [busy, setBusy] = useState('');
+            const doExport = async (kind) => { setBusy(kind); try { await exportReport(entry, show, machineFile, kind); } catch (e) { alert('Export impossible : ' + e.message); } setBusy(''); };
             const [show, setShow] = useState('all');
             const rep = entry.report;
             const fmt = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -1339,7 +1464,7 @@
                             <div className="flex gap-2">
                                 {[['all', 'Tout'], ['todo', 'À traiter'], ['done', 'Validés']].map(([k, l]) => <button key={k} onClick={() => setShow(k)} className={`px-3 py-1 rounded-full text-xs font-medium border transition ${show === k ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}>{l}</button>)}
                             </div>
-                            <div className="max-h-[50vh] overflow-y-auto thin-scroll space-y-4 pr-1">
+                            <div className="max-h-[42vh] overflow-y-auto thin-scroll space-y-4 pr-1">
                                 {REPORT_SECTIONS.map(([k, l]) => {
                                     const list = (rep[k] || []).filter((x) => show === 'all' || (show === 'done' ? x.v : !x.v));
                                     if (!list.length) return null;
@@ -1361,7 +1486,10 @@
                             </div>
                         </div>
                     )}
-                    <div className="mt-4 flex justify-end">
+                    <div className="mt-4 flex flex-wrap justify-between gap-2">
+                        <div className="flex gap-2">
+                            {['png', 'pdf'].map((k) => <button key={k} disabled={!rep || !!busy} onClick={() => doExport(k)} title={`Exporter le rapport en ${k.toUpperCase()} (avec la date et l'heure d'export)`} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition"><Icon n="download" className="w-4 h-4" />{busy === k ? '…' : k.toUpperCase()}</button>)}
+                        </div>
                         <button onClick={() => onDelete(entry.ts)} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium text-red-600 border border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" />Supprimer cette analyse</button>
                     </div>
                 </Modal>
@@ -1955,7 +2083,7 @@
                         </section>
                     </main>
 
-                    {reportTs && history.find((e) => e.ts === reportTs) && <ReportModal entry={history.find((e) => e.ts === reportTs)} onClose={() => setReportTs(null)} onDelete={deleteEntry} />}
+                    {reportTs && history.find((e) => e.ts === reportTs) && <ReportModal entry={history.find((e) => e.ts === reportTs)} machineFile={machineFile} onClose={() => setReportTs(null)} onDelete={deleteEntry} />}
                     {settingsOpen && <SettingsModal cfg={cfg} onClose={() => setSettingsOpen(false)} onSave={(c) => { setCfg(c); store.set('sync_relay', JSON.stringify(c)); setSettingsOpen(false); showToast('Réglages enregistrés'); }} />}
                     {importOpen && <ImportModal cfg={cfg} sites={sites} siteId={siteId} busy={importing} loadSites={loadSites} onImport={importNotion} onSettings={() => { setImportOpen(false); setSettingsOpen(true); }} onClose={() => setImportOpen(false)} />}
                     {editRow && <NotionEditModal row={editRow} pages={notionStore && notionStore.pages} valid={notionValid} onApply={applyNotion} onClose={() => setEditRow(null)} />}
