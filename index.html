@@ -1548,6 +1548,7 @@
                                 <Icon n="swap" className="w-5 h-5" />{plan ? 'Régénérer le plan' : 'Générer le plan'}
                             </button>
                             {plan && <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="download" className="w-4 h-4" />CSV</button>}
+                            {plan && <button onClick={async () => { await exportMoveSheet(plan, machineName, machineFile); showToast('Fiche PNG exportée'); }} title="Exporter la fiche terrain en PNG (date d'export incluse)" className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="download" className="w-4 h-4" />PNG</button>}
                             {plan && <button onClick={() => save(null, 'Plan supprimé')} className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium text-red-600 border border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" />Supprimer le plan</button>}
                         </div>
                         <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">Étage = 2e chiffre du rack. Sources : subdivisions pleines (WEB lock ou AUTOMATE B2). Cibles : vides sur WEB (free) et AUTOMATE (CV), même température, même type en priorité (sinon type plus grand), rack ni KO ni FP. Le plan est figé à la génération : il reste valable après les déplacements, même quand les nouveaux exports changent.</p>
@@ -1639,6 +1640,83 @@
                     )}
                 </div>
             );
+        }
+
+        // ---- Export PNG du plan de déplacement : fiche terrain (rack > casier > subdivision), source -> cible
+        function renderMoveSheet(plan, machineName, exportedAt) {
+            const W = 1100, M = 36, SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', MONO = 'ui-monospace, Menlo, Consolas, monospace';
+            const TEMP = { HT: ['#b45309', '#fef3c7'], MT: ['#0369a1', '#e0f2fe'], LT: ['#4338ca', '#e0e7ff'] };
+            const z3 = (n) => String(n).padStart(3, '0');
+            const fmt = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+            const items = [...plan.items].sort((a, b) => (a.rack || '').localeCompare(b.rack || '', 'fr', { numeric: true }) || a.id - b.id);
+            const groups = [];
+            items.forEach((it) => { let g = groups[groups.length - 1]; if (!g || g.rack !== it.rack) { g = { rack: it.rack, list: [] }; groups.push(g); } g.list.push(it); });
+            const ROW = 92, GH = 38, HEAD = 150;
+            const H = HEAD + groups.reduce((n, g) => n + GH + g.list.length * ROW + 8, 0) + 50;
+            const S = Math.min(2, 30000 / H);
+            const cv = document.createElement('canvas'); cv.width = Math.round(W * S); cv.height = Math.round(H * S);
+            const c = cv.getContext('2d'); c.scale(S, S);
+            c.fillStyle = '#ffffff'; c.fillRect(0, 0, W, H);
+            const done = items.filter((i) => i.moved).length, reas = items.filter((i) => i.reassigned).length, none = items.filter((i) => !i.tgt).length;
+            c.fillStyle = '#4f46e5'; c.font = `700 26px ${SANS}`; c.fillText(`Plan de déplacement · ${machineName}`, M, 44);
+            c.fillStyle = '#0f172a'; c.font = `600 16px ${SANS}`; c.fillText(`Étage ${plan.srcFloor} → ${plan.dstFloor === '*' ? 'autres étages' : 'étage ' + plan.dstFloor}  ·  ${items.length} courses  ·  ${done} déplacée(s)  ·  ${reas} pickUpId réattribué(s)${none ? `  ·  ${none} sans cible` : ''}`, M, 74);
+            c.fillStyle = '#334155'; c.font = `400 14px ${SANS}`; c.fillText(`Plan généré le ${new Date(plan.ts).toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'short' })}`, M, 98);
+            c.fillStyle = '#b91c1c'; c.font = `700 15px ${SANS}`; c.fillText(`Exporté le ${exportedAt}`, M, 122);
+            c.fillStyle = '#64748b'; c.font = `400 12px ${SANS}`; c.fillText('Lecture : 1) aller au RACK  2) trouver le CASIER  3) ouvrir la SUBDIVISION  →  déposer dans le casier / la subdivision de droite', M, 142);
+            const label = (t, x, y, col) => { c.fillStyle = col || '#94a3b8'; c.font = `700 9px ${SANS}`; c.fillText(t, x, y); };
+            // bloc : [RACK] [CASIER] [SUB] + température + type ; w = largeur du bloc
+            const block = (x, y, o, accent) => {
+                const w = 440, h = ROW - 12;
+                c.fillStyle = '#f8fafc'; c.fillRect(x, y, w, h);
+                c.fillStyle = accent; c.fillRect(x, y, 5, h);
+                if (!o) { c.fillStyle = '#dc2626'; c.font = `700 20px ${SANS}`; c.fillText('AUCUNE CIBLE', x + 24, y + 44); return; }
+                label('RACK', x + 18, y + 16);
+                c.fillStyle = '#0f172a'; c.font = `700 22px ${MONO}`; c.fillText(o.rack || '—', x + 18, y + 42);
+                const al = rackAlias(o.rack); if (al) { c.fillStyle = '#94a3b8'; c.font = `400 11px ${SANS}`; c.fillText(`(${al})`, x + 18, y + 57); }
+                label('CASIER', x + 118, y + 16);
+                c.fillStyle = '#0f172a'; c.font = `800 44px ${MONO}`; c.fillText(z3(Math.floor(o.id / 10)), x + 118, y + 56);
+                label('SUBDIV.', x + 262, y + 16);
+                c.fillStyle = '#ffffff'; c.fillRect(x + 262, y + 22, 44, 44); c.strokeStyle = '#0f172a'; c.lineWidth = 2; c.strokeRect(x + 262, y + 22, 44, 44);
+                c.fillStyle = '#0f172a'; c.font = `800 30px ${MONO}`; c.textAlign = 'center'; c.fillText(String(o.id % 10), x + 284, y + 54); c.textAlign = 'left';
+                const t = TEMP[o.area] || ['#334155', '#e2e8f0'];
+                c.fillStyle = t[1]; c.fillRect(x + 330, y + 12, 96, 26); c.fillStyle = t[0]; c.font = `800 16px ${SANS}`; c.textAlign = 'center'; c.fillText(o.area || '?', x + 378, y + 31); c.textAlign = 'left';
+                c.fillStyle = '#475569'; c.font = `600 13px ${SANS}`; c.fillText(o.size || '', x + 332, y + 58);
+            };
+            let y = HEAD;
+            groups.forEach((g) => {
+                c.fillStyle = '#e0e7ff'; c.fillRect(M, y, W - 2 * M, GH - 6);
+                c.fillStyle = '#3730a3'; c.font = `800 17px ${MONO}`; c.fillText(`RACK ${g.rack || '—'}`, M + 12, y + 22);
+                c.font = `600 13px ${SANS}`; c.fillText(`${rackAlias(g.rack) ? '(' + rackAlias(g.rack) + ')  ·  ' : ''}${g.list.length} casier(s)/subdiv. à récupérer`, M + 150, y + 22);
+                y += GH;
+                g.list.forEach((it) => {
+                    // case à cocher
+                    c.strokeStyle = '#475569'; c.lineWidth = 1.5; c.strokeRect(M, y + 30, 18, 18);
+                    if (it.moved) { c.strokeStyle = '#059669'; c.lineWidth = 3; c.beginPath(); c.moveTo(M + 4, y + 40); c.lineTo(M + 8, y + 44); c.lineTo(M + 15, y + 34); c.stroke(); }
+                    const sx = M + 30, tx = sx + 440 + 66;
+                    block(sx, y, { id: it.id, rack: it.rack, area: it.area, size: it.size }, '#4f46e5');
+                    // flèche
+                    c.strokeStyle = '#0f172a'; c.lineWidth = 3; c.beginPath(); c.moveTo(sx + 452, y + 40); c.lineTo(sx + 494, y + 40); c.stroke();
+                    c.fillStyle = '#0f172a'; c.beginPath(); c.moveTo(sx + 506, y + 40); c.lineTo(sx + 492, y + 31); c.lineTo(sx + 492, y + 49); c.fill();
+                    const t = it.tgt;
+                    block(tx, y, t ? { id: t.id, rack: t.rack, area: t.area, size: t.size } : null, !t ? '#dc2626' : t.level === 'bad' ? '#dc2626' : t.level === 'warn' ? '#f59e0b' : '#10b981');
+                    // pickUpId (petit) + avertissements
+                    c.fillStyle = '#64748b'; c.font = `400 11px ${MONO}`; c.fillText(`pickUpId ${it.pickUpId || '—'}${it.order ? '  ·  cmd ' + it.order : ''}`, sx + 4, y + ROW - 3);
+                    const info = [t && t.manual ? 'cible manuelle' : '', ...(t ? t.warns : []), it.moved ? 'déplacé le ' + fmt(it.moved) : '', it.reassigned ? 'pickUpId réattribué le ' + fmt(it.reassigned) : '', it.note].filter(Boolean).join('  ·  ');
+                    if (info) { c.fillStyle = t && t.level !== 'ok' ? '#b45309' : '#475569'; c.font = `400 11px ${SANS}`; c.fillText(info.length > 80 ? info.slice(0, 79) + '…' : info, tx + 4, y + ROW - 3); }
+                    c.strokeStyle = '#e2e8f0'; c.lineWidth = 1; c.beginPath(); c.moveTo(M, y + ROW - 0.5); c.lineTo(W - M, y + ROW - 0.5); c.stroke();
+                    y += ROW;
+                });
+                y += 8;
+            });
+            c.fillStyle = '#94a3b8'; c.font = `400 11px ${SANS}`; c.fillText(`Sync-Lockers · plan de déplacement · exporté le ${exportedAt}`, M, H - 18);
+            return cv;
+        }
+        function exportMoveSheet(plan, machineName, machineFile) {
+            const now = new Date(), z2 = (v) => String(v).padStart(2, '0');
+            const exportedAt = now.toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'medium' });
+            const name = `deplacement_${machineFile}_etage${plan.srcFloor}_${now.getFullYear()}${z2(now.getMonth() + 1)}${z2(now.getDate())}_${z2(now.getHours())}${z2(now.getMinutes())}.png`;
+            const cv = renderMoveSheet(plan, machineName, exportedAt);
+            return new Promise((res) => cv.toBlob((b) => { const u = URL.createObjectURL(b), a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1500); res(); }, 'image/png'));
         }
 
         const REPORT_SECTIONS = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d\u2019occupation'], ['incoh', 'Incohérences']];
