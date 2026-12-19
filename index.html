@@ -1,6 +1,5 @@
 <!DOCTYPE html>
 <html lang="fr">
-
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -12,48 +11,17 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script>tailwind.config = { darkMode: 'class' };</script>
     <style>
-        body {
-            font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-        }
-
-        .bg-app {
-            background:
-                radial-gradient(1100px 420px at 8% -10%, rgba(99, 102, 241, .13), transparent 60%),
-                radial-gradient(900px 420px at 100% 0%, rgba(16, 185, 129, .09), transparent 60%);
-        }
-
-        .tnum {
-            font-variant-numeric: tabular-nums;
-        }
-
-        .thin-scroll::-webkit-scrollbar {
-            width: 8px;
-            height: 8px;
-        }
-
-        .thin-scroll::-webkit-scrollbar-thumb {
-            background: rgba(148, 163, 184, .45);
-            border-radius: 8px;
-        }
-
-        @keyframes pop {
-            from {
-                opacity: 0;
-                transform: translateY(6px);
-            }
-
-            to {
-                opacity: 1;
-                transform: none;
-            }
-        }
-
-        .pop {
-            animation: pop .25s ease-out;
-        }
+        body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+        .bg-app { background:
+            radial-gradient(1100px 420px at 8% -10%, rgba(99,102,241,.13), transparent 60%),
+            radial-gradient(900px 420px at 100% 0%, rgba(16,185,129,.09), transparent 60%); }
+        .tnum { font-variant-numeric: tabular-nums; }
+        .thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+        .thin-scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,.45); border-radius: 8px; }
+        @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+        .pop { animation: pop .25s ease-out; }
     </style>
 </head>
-
 <body class="bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 antialiased">
     <div id="root"></div>
 
@@ -96,7 +64,7 @@
                 if (c === '{' || c === '[') { if (depth === 0) start = i; depth++; }
                 else if (c === '}' || c === ']') {
                     depth--;
-                    if (depth === 0 && start >= 0) { try { out.push(JSON.parse(t.slice(start, i + 1))); } catch (e) { } start = -1; }
+                    if (depth === 0 && start >= 0) { try { out.push(JSON.parse(t.slice(start, i + 1))); } catch (e) {} start = -1; }
                     if (depth < 0) depth = 0;
                 }
             }
@@ -136,6 +104,7 @@
                     comment: it.comments || '',
                     updatedAt: it.updatedAt || '',
                     order: it.orderNumber || '',
+                    pickUpId: it.pickUpId == null ? '' : String(it.pickUpId).trim(),
                     expired: !!it.expired
                 };
             });
@@ -529,6 +498,78 @@
         }
         const rkSnap = (a) => `${a.notion}|${a.plcState}|${a.lockers.join(',')}`;
         const incKey = (a) => `${a.src}|${a.ref}|${a.title}`;
+
+        // ===== Déplacement de courses : inventaire des subdivisions, évaluation d'une cible, plan =====
+        // Taille La-b = a×b subdivisions par casier : moins de subdivisions = case plus grande.
+        const sizeSubs = (sz) => { const m = /^L(\d+)-(\d+)$/i.exec(String(sz || '').trim()); return m ? +m[1] * +m[2] : 99; };
+        const floorOfRack = (rk) => (rk && String(rk).length >= 4 ? String(rk)[1] : '');
+        const notionStateOf = (notion, id, rack) => {
+            const s = notion.sub[id] != null ? notion.sub[id] : null;
+            const lk = notion.locker[lockerOf(id)] != null ? notion.locker[lockerOf(id)] : null;
+            if (s != null || lk != null) return { st: mergeNotion(s, lk), via: '' };
+            return rack && notion.rack[rack] != null ? { st: notion.rack[rack], via: rack } : { st: null, via: '' };
+        };
+        function buildSubInventory(web, notion, plc) {
+            const inv = {};
+            Object.keys(plc.map).forEach((k) => {
+                const id = +k, L = lockerOf(id), pi = plc.info[L] || {};
+                const w = web.map[id] || null, rack = pi.rack || '';
+                const nn = notionStateOf(notion, id, rack);
+                const r = rack && plc.racks ? plc.racks[rack] : null;
+                inv[id] = {
+                    id, locker: L, sub: subOf(id), rack, floor: floorOfRack(rack), area: pi.area || '', size: pi.size || '',
+                    plc: plc.map[id], web: w ? w.state : null, pickUpId: w ? w.pickUpId || '' : '', order: w ? w.order || '' : '',
+                    notion: nn.st, notionVia: nn.via, rackState: r ? r.state : ''
+                };
+            });
+            return inv;
+        }
+        const invIsFull = (r) => r.plc === 'b2' || r.web === 'lock';
+        const invIsFree = (r) => r.plc === 'cv' && r.web === 'free';
+        // évalue une subdivision comme cible d'une source (src = ligne d'inventaire)
+        function evalTarget(inv, id, src) {
+            const t = inv[id];
+            if (!t) return { id, size: '', area: '', rack: '', floor: '', level: 'bad', warns: ['Subdivision inconnue (absente du PLC)'] };
+            const bad = [], warn = [];
+            if (t.plc !== 'cv') bad.push(`AUTOMATE : ${t.plc}`);
+            if (t.web !== 'free') bad.push(`WEB : ${t.web == null ? 'absent' : t.web}`);
+            if (src && src.area && t.area !== src.area) bad.push(`Température ${t.area || '?'} ≠ ${src.area}`);
+            if (src && src.size && t.size !== src.size) {
+                if (sizeSubs(t.size) < sizeSubs(src.size)) warn.push(`Type plus grand (${t.size} au lieu de ${src.size})`);
+                else bad.push(`Type plus petit (${t.size} pour ${src.size})`);
+            }
+            if (t.rackState === 'KO' || t.rackState === 'FP') bad.push(`Rack ${t.rackState}`);
+            if (src && src.floor && t.floor === src.floor) warn.push('Même étage que la source');
+            if (isCrit('notion', t.notion)) warn.push(`Notion : ${t.notion}${t.notionVia ? ' (rack)' : ''}`);
+            return { id, size: t.size, area: t.area, rack: t.rack, floor: t.floor, level: bad.length ? 'bad' : warn.length ? 'warn' : 'ok', warns: [...bad, ...warn] };
+        }
+        // plan : sources = subdivisions pleines de l'étage de départ ; cibles = vides saines d'un autre étage
+        function planMoves(inv, srcFloor, dstFloor) {
+            const rows = Object.keys(inv).map((k) => inv[k]);
+            const sources = rows.filter((r) => invIsFull(r) && r.floor === srcFloor).sort((a, b) => a.id - b.id);
+            const cands = rows.filter((r) => invIsFree(r) && r.floor !== srcFloor && r.floor !== '' && (dstFloor === '*' || r.floor === dstFloor) && r.rackState !== 'KO' && r.rackState !== 'FP');
+            const used = new Set(), pick = {};
+            // les plus grandes cases d'abord : le repli ne va que vers du plus grand
+            [...sources].sort((a, b) => sizeSubs(a.size) - sizeSubs(b.size) || a.id - b.id).forEach((src) => {
+                let best = null, bestScore = null;
+                cands.forEach((c) => {
+                    if (used.has(c.id) || c.area !== src.area || !src.area) return;
+                    const d = sizeSubs(c.size) - sizeSubs(src.size);
+                    if (d > 0) return;
+                    const score = [-d, isCrit('notion', c.notion) ? 1 : 0, c.rack[0] === src.rack[0] ? 0 : 1, c.id];
+                    let less = !bestScore;
+                    if (bestScore) for (let i = 0; i < score.length; i++) { if (score[i] !== bestScore[i]) { less = score[i] < bestScore[i]; break; } }
+                    if (less) { best = c; bestScore = score; }
+                });
+                if (best) { used.add(best.id); pick[src.id] = best.id; }
+            });
+            return sources.map((src) => ({
+                id: src.id, pickUpId: src.pickUpId, order: src.order, rack: src.rack, floor: src.floor, area: src.area, size: src.size,
+                srcWarns: [...(src.web !== 'lock' ? [`WEB : ${src.web == null ? 'absent' : src.web}`] : []), ...(src.plc !== 'b2' ? [`AUTOMATE : ${src.plc}`] : []), ...(!src.pickUpId ? ['pickUpId introuvable (WEB)'] : [])],
+                tgt: pick[src.id] != null ? { ...evalTarget(inv, pick[src.id], src), manual: false } : null,
+                moved: 0, reassigned: 0, note: ''
+            }));
+        }
         // </core>
 
         /* =====================================================================
@@ -536,8 +577,8 @@
            ===================================================================== */
         const store = {
             get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-            set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } },
-            del(k) { try { localStorage.removeItem(k); } catch (e) { } }
+            set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+            del(k) { try { localStorage.removeItem(k); } catch (e) {} }
         };
 
         const SYS_LABEL = { web: 'WEB', notion: 'NOTION', plc: 'AUTOMATE' };
@@ -557,6 +598,8 @@
             play: 'M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664zM21 12a9 9 0 11-18 0 9 9 0 0118 0z',
             sun: 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z',
             moon: 'M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z',
+            arrow: 'M14 5l7 7m0 0l-7 7m7-7H3',
+            swap: 'M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4',
             copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z',
             x: 'M6 18L18 6M6 6l12 12',
             sort: 'M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4',
@@ -574,9 +617,9 @@
         );
 
         const ACCENT = {
-            web: { tile: 'bg-sky-100 text-sky-600 dark:bg-sky-500/15 dark:text-sky-300', drag: 'ring-sky-400', dot: 'bg-sky-500' },
+            web:    { tile: 'bg-sky-100 text-sky-600 dark:bg-sky-500/15 dark:text-sky-300',          drag: 'ring-sky-400',    dot: 'bg-sky-500' },
             notion: { tile: 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300', drag: 'ring-emerald-400', dot: 'bg-emerald-500' },
-            plc: { tile: 'bg-violet-100 text-violet-600 dark:bg-violet-500/15 dark:text-violet-300', drag: 'ring-violet-400', dot: 'bg-violet-500' }
+            plc:    { tile: 'bg-violet-100 text-violet-600 dark:bg-violet-500/15 dark:text-violet-300',     drag: 'ring-violet-400',  dot: 'bg-violet-500' }
         };
 
         const CARD = 'rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm';
@@ -665,10 +708,10 @@
             const chip = status.tone === 'warn'
                 ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30'
                 : status.tone === 'ok'
-                    ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30'
-                    : status.tone === 'err'
-                        ? 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30'
-                        : 'bg-slate-100 text-slate-500 ring-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:ring-slate-700';
+                ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30'
+                : status.tone === 'err'
+                    ? 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30'
+                    : 'bg-slate-100 text-slate-500 ring-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:ring-slate-700';
 
             return (
                 <div
@@ -1331,27 +1374,23 @@
             const rep = entry.report || {};
             const blocks = [];
             const when = new Date(entry.ts).toLocaleString('fr-FR', { dateStyle: 'full', timeStyle: 'short' });
-            blocks.push({
-                h: 96, draw: (c, y) => {
-                    c.fillStyle = '#4f46e5'; c.font = `700 24px ${SANS}`; c.fillText(`Rapport d'analyse · ${entry.machineName || 'Machine ' + entry.machine}`, M, y + 28);
-                    c.fillStyle = '#334155'; c.font = `400 14px ${SANS}`;
-                    c.fillText(`Analyse lancée le ${when}${entry.total != null ? ` · ${entry.total} sous-casiers croisés` : ''}`, M, y + 54);
-                    c.fillStyle = '#0f172a'; c.font = `700 14px ${SANS}`; c.fillText(`Exporté le ${exportedAt}`, M, y + 76);
-                }
-            });
+            blocks.push({ h: 96, draw: (c, y) => {
+                c.fillStyle = '#4f46e5'; c.font = `700 24px ${SANS}`; c.fillText(`Rapport d'analyse · ${entry.machineName || 'Machine ' + entry.machine}`, M, y + 28);
+                c.fillStyle = '#334155'; c.font = `400 14px ${SANS}`;
+                c.fillText(`Analyse lancée le ${when}${entry.total != null ? ` · ${entry.total} sous-casiers croisés` : ''}`, M, y + 54);
+                c.fillStyle = '#0f172a'; c.font = `700 14px ${SANS}`; c.fillText(`Exporté le ${exportedAt}`, M, y + 76);
+            } });
             const secs = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d’occupation'], ['incoh', 'Incohérences']];
             const bw = (W - 2 * M - 30) / 4;
-            blocks.push({
-                h: 84, draw: (c, y) => {
-                    secs.forEach(([k, l], i) => {
-                        const list = rep[k] || [], d = list.filter((x) => x.v).length, x0 = M + i * (bw + 10);
-                        c.strokeStyle = '#cbd5e1'; c.lineWidth = 1; c.strokeRect(x0, y, bw, 70);
-                        c.fillStyle = '#64748b'; c.font = `700 11px ${SANS}`; c.fillText(l.toUpperCase(), x0 + 10, y + 22);
-                        c.fillStyle = list.length - d > 0 ? '#dc2626' : '#059669'; c.font = `700 22px ${SANS}`; c.fillText(String(list.length - d), x0 + 10, y + 50);
-                        c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; c.fillText(`à traiter · ${d} validé(s)`, x0 + 10 + c.measureText(String(list.length - d)).width * 1.7 + 6, y + 50);
-                    });
-                }
-            });
+            blocks.push({ h: 84, draw: (c, y) => {
+                secs.forEach(([k, l], i) => {
+                    const list = rep[k] || [], d = list.filter((x) => x.v).length, x0 = M + i * (bw + 10);
+                    c.strokeStyle = '#cbd5e1'; c.lineWidth = 1; c.strokeRect(x0, y, bw, 70);
+                    c.fillStyle = '#64748b'; c.font = `700 11px ${SANS}`; c.fillText(l.toUpperCase(), x0 + 10, y + 22);
+                    c.fillStyle = list.length - d > 0 ? '#dc2626' : '#059669'; c.font = `700 22px ${SANS}`; c.fillText(String(list.length - d), x0 + 10, y + 50);
+                    c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; c.fillText(`à traiter · ${d} validé(s)`, x0 + 10 + c.measureText(String(list.length - d)).width * 1.7 + 6, y + 50);
+                });
+            } });
             const flt = show === 'todo' ? 'Filtre : à traiter' : show === 'done' ? 'Filtre : validés' : '';
             if (flt) blocks.push({ h: 24, draw: (c, y) => { c.fillStyle = '#64748b'; c.font = `italic 400 12px ${SANS}`; c.fillText(flt, M, y + 14); } });
             const LW = 120, BW = 200, DW = W - 2 * M - LW - BW - 24;
@@ -1362,20 +1401,18 @@
                 list.forEach((x) => {
                     const lines = wrap(x.d, DW, `400 12px ${SANS}`), lab = wrap(x.l, LW, `700 13px ${MONO}`);
                     const n = Math.max(lines.length, lab.length);
-                    blocks.push({
-                        h: n * 17 + 12, draw: (c, y) => {
-                            c.fillStyle = '#0f172a'; c.font = `700 13px ${MONO}`; lab.forEach((t, i) => c.fillText(t, M, y + 16 + i * 17));
-                            c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; lines.forEach((t, i) => c.fillText(t, M + LW + 12, y + 16 + i * 17));
-                            const txt = x.v ? `Validé le ${fmt(x.v)}` : 'À traiter';
-                            c.font = `700 11px ${SANS}`; const tw = c.measureText(txt).width + 16, bx = W - M - tw;
-                            c.fillStyle = x.v ? '#d1fae5' : '#fee2e2'; c.fillRect(bx, y + 3, tw, 20);
-                            c.fillStyle = x.v ? '#047857' : '#b91c1c'; c.fillText(txt, bx + 8, y + 17);
-                            c.strokeStyle = '#f1f5f9'; c.beginPath(); c.moveTo(M, y + n * 17 + 11); c.lineTo(W - M, y + n * 17 + 11); c.stroke();
-                        }
-                    });
+                    blocks.push({ h: n * 17 + 12, draw: (c, y) => {
+                        c.fillStyle = '#0f172a'; c.font = `700 13px ${MONO}`; lab.forEach((t, i) => c.fillText(t, M, y + 16 + i * 17));
+                        c.fillStyle = '#334155'; c.font = `400 12px ${SANS}`; lines.forEach((t, i) => c.fillText(t, M + LW + 12, y + 16 + i * 17));
+                        const txt = x.v ? `Validé le ${fmt(x.v)}` : 'À traiter';
+                        c.font = `700 11px ${SANS}`; const tw = c.measureText(txt).width + 16, bx = W - M - tw;
+                        c.fillStyle = x.v ? '#d1fae5' : '#fee2e2'; c.fillRect(bx, y + 3, tw, 20);
+                        c.fillStyle = x.v ? '#047857' : '#b91c1c'; c.fillText(txt, bx + 8, y + 17);
+                        c.strokeStyle = '#f1f5f9'; c.beginPath(); c.moveTo(M, y + n * 17 + 11); c.lineTo(W - M, y + n * 17 + 11); c.stroke();
+                    } });
                 });
             });
-            if (!blocks.some((b) => b.keep)) blocks.push({ h: 30, draw: (c, y) => { c.fillStyle = '#64748b'; c.font = `400 13px ${SANS}`; c.fillText('Aucun élément à afficher.', M, y + 20); } });
+            if (!blocks.some((b) => b.keep) ) blocks.push({ h: 30, draw: (c, y) => { c.fillStyle = '#64748b'; c.font = `400 13px ${SANS}`; c.fillText('Aucun élément à afficher.', M, y + 20); } });
             // pagination
             const paged = isFinite(pageH), pages = [[]];
             let y = M;
@@ -1433,6 +1470,175 @@
             const pages = renderReportPages(entry, show, exportedAt, 1414);
             save(buildPdf(pages, 595, 842), base + '.pdf');
             return Promise.resolve();
+        }
+
+        function MovePanel({ inv, plan, setPlan, machineName, machineFile, showToast, webPartial, ready }) {
+            const [filter, setFilter] = useState('all');
+            const [q, setQ] = useState('');
+            const [edit, setEdit] = useState(null);
+            const [editVal, setEditVal] = useState('');
+            const floorsFull = useMemo(() => [...new Set(Object.values(inv).filter((r) => invIsFull(r) && r.floor).map((r) => r.floor))].sort(), [inv]);
+            const floorsAll = useMemo(() => [...new Set(Object.values(inv).filter((r) => r.floor).map((r) => r.floor))].sort(), [inv]);
+            const [srcFloor, setSrcFloor] = useState(() => (plan && plan.srcFloor) || '');
+            const [dstFloor, setDstFloor] = useState(() => (plan && plan.dstFloor) || '*');
+            useEffect(() => { if (!srcFloor && floorsFull.length) setSrcFloor(floorsFull[0]); }, [floorsFull]);
+            const items = plan ? plan.items : [];
+            const save = (next, undoMsg) => { const before = plan; setPlan(next); if (undoMsg) showToast(undoMsg, () => setPlan(before)); };
+            const patch = (id, fn) => setPlan({ ...plan, items: plan.items.map((it) => (it.id === id ? fn(it) : it)) });
+            const generate = () => {
+                const its = planMoves(inv, srcFloor, dstFloor);
+                save({ ts: Date.now(), srcFloor, dstFloor, items: its }, plan ? 'Ancien plan remplacé' : null);
+            };
+            const usedBy = useMemo(() => { const m = {}; items.forEach((it) => { if (it.tgt) m[it.tgt.id] = (m[it.tgt.id] || 0) + 1; }); return m; }, [items]);
+            const candidates = useMemo(() => {
+                if (!plan) return [];
+                const taken = new Set(items.filter((i) => i.tgt).map((i) => i.tgt.id));
+                return Object.values(inv).filter((r) => invIsFree(r) && r.floor !== plan.srcFloor && !taken.has(r.id)).sort((a, b) => a.id - b.id);
+            }, [inv, plan, items]);
+            const commitEdit = (it) => {
+                const v = editVal.trim();
+                if (v === '') { patch(it.id, (x) => ({ ...x, tgt: null })); setEdit(null); return; }
+                if (!/^\d{4}$/.test(v)) { showToast('Saisir 4 chiffres (ex. 0381)'); return; }
+                const src = inv[it.id] || { area: it.area, size: it.size, floor: it.floor };
+                const tid = parseInt(v, 10);
+                patch(it.id, (x) => ({ ...x, tgt: { ...evalTarget(inv, tid, src), manual: true } }));
+                setEdit(null);
+            };
+            const stat = (it) => (it.reassigned ? 'done' : it.moved ? 'moved' : !it.tgt ? 'none' : 'todo');
+            const counts = { all: items.length, todo: 0, moved: 0, done: 0, none: 0, warn: 0 };
+            items.forEach((it) => { const st = stat(it); counts[st]++; if (it.tgt && it.tgt.level !== 'ok') counts.warn++; });
+            const list = items.filter((it) => {
+                if (filter === 'todo' && it.moved) return false;
+                if (filter === 'toreassign' && !(it.moved && !it.reassigned)) return false;
+                if (filter === 'none' && it.tgt) return false;
+                if (filter === 'warn' && !(it.tgt && it.tgt.level !== 'ok') && !(usedBy[it.tgt && it.tgt.id] > 1)) return false;
+                const t = q.trim().toLowerCase();
+                return !t || String(it.id).padStart(4, '0').includes(t) || (it.pickUpId || '').includes(t) || (it.tgt && String(it.tgt.id).padStart(4, '0').includes(t)) || (it.note || '').toLowerCase().includes(t);
+            });
+            const pad = (n) => String(n).padStart(4, '0');
+            const fmtD = (ts) => new Date(ts).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+            const lvlCls = { ok: 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30', warn: 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', bad: 'bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30' };
+            const exportCsv = () => {
+                const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+                const head = ['Source', 'Rack source', 'Température', 'Type', 'pickUpId initial', 'N° commande', 'Cible', 'Rack cible', 'Type cible', 'Cible manuelle', 'Avertissements', 'Déplacé le', 'pickUpId réattribué le', 'Note'];
+                const rows = items.map((it) => [pad(it.id), rackLabel(it.rack), it.area, it.size, it.pickUpId, it.order, it.tgt ? pad(it.tgt.id) : '', it.tgt ? rackLabel(it.tgt.rack) : '', it.tgt ? it.tgt.size : '', it.tgt && it.tgt.manual ? 'oui' : '', it.tgt ? it.tgt.warns.join(' ; ') : 'aucune cible', it.moved ? new Date(it.moved).toLocaleString('fr-FR') : '', it.reassigned ? new Date(it.reassigned).toLocaleString('fr-FR') : '', it.note]);
+                downloadFile(`deplacement_${machineFile}_etage${plan.srcFloor}_${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + [head, ...rows].map((r) => r.map(esc).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+                showToast(`${items.length} lignes exportées`);
+            };
+            const copy = async (t) => { showToast((await copyText(t)) ? 'Copié' : 'Copie impossible'); };
+            const chips = [['all', 'Tout', counts.all], ['todo', 'À déplacer', counts.todo + counts.none], ['toreassign', 'pickUpId à réattribuer', counts.moved], ['none', 'Sans cible', counts.none], ['warn', 'Avertissements', counts.warn]];
+            return (
+                <div className="space-y-4 pop">
+                    <div className={`${CARD} p-4`}>
+                        <div className="flex flex-wrap items-end gap-3">
+                            <label className="text-xs font-medium text-slate-500">Étage de départ
+                                <select value={srcFloor} onChange={(e) => setSrcFloor(e.target.value)} className={`${inputCls} mt-1 w-36`}>
+                                    {floorsFull.length === 0 && <option value="">—</option>}
+                                    {floorsFull.map((f) => <option key={f} value={f}>Étage {f}</option>)}
+                                </select>
+                            </label>
+                            <Icon n="arrow" className="w-5 h-5 text-slate-400 mb-2.5" />
+                            <label className="text-xs font-medium text-slate-500">Étage d'arrivée
+                                <select value={dstFloor} onChange={(e) => setDstFloor(e.target.value)} className={`${inputCls} mt-1 w-44`}>
+                                    <option value="*">Tous les autres</option>
+                                    {floorsAll.filter((f) => f !== srcFloor).map((f) => <option key={f} value={f}>Étage {f}</option>)}
+                                </select>
+                            </label>
+                            <button onClick={generate} disabled={!ready || !srcFloor} className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm text-white bg-gradient-to-br from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 disabled:opacity-40 transition">
+                                <Icon n="swap" className="w-5 h-5" />{plan ? 'Régénérer le plan' : 'Générer le plan'}
+                            </button>
+                            {plan && <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="download" className="w-4 h-4" />CSV</button>}
+                            {plan && <button onClick={() => save(null, 'Plan supprimé')} className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium text-red-600 border border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10 transition"><Icon n="trash" className="w-4 h-4" />Supprimer le plan</button>}
+                        </div>
+                        <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">Étage = 2e chiffre du rack. Sources : subdivisions pleines (WEB lock ou AUTOMATE B2). Cibles : vides sur WEB (free) et AUTOMATE (CV), même température, même type en priorité (sinon type plus grand), rack ni KO ni FP. Le plan est figé à la génération : il reste valable après les déplacements, même quand les nouveaux exports changent.</p>
+                        {!ready && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">Chargez les exports AUTOMATE et WEB (Notion facultatif) pour générer un plan.</p>}
+                        {ready && webPartial && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">Export WEB partiel : les subdivisions absentes du WEB ne sont jamais proposées comme cibles et les pickUpId manquants sont signalés.</p>}
+                        {plan && <p className="mt-2 text-xs text-slate-500">Plan « {machineName} » · étage {plan.srcFloor} → {plan.dstFloor === '*' ? 'autres étages' : 'étage ' + plan.dstFloor} · généré le {new Date(plan.ts).toLocaleString('fr-FR')}</p>}
+                    </div>
+
+                    {plan && (
+                        <>
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                                <Kpi label="Subdivisions pleines" value={counts.all} />
+                                <Kpi label="À déplacer" value={counts.todo + counts.none} />
+                                <Kpi label="pickUpId à réattribuer" value={counts.moved} tone={counts.moved ? 'bad' : 'good'} />
+                                <Kpi label="Terminées" value={counts.done} tone="good" />
+                                <Kpi label="Sans cible" value={counts.none} tone={counts.none ? 'bad' : 'good'} />
+                            </div>
+                            <div className={`${CARD} overflow-hidden`}>
+                                <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                    <div className="flex flex-wrap gap-2">
+                                        {chips.map(([k, l, n]) => <button key={k} onClick={() => setFilter(k)} className={`px-3 py-1 rounded-full text-xs font-medium border transition ${filter === k ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`}>{l} <span className="opacity-70 tnum">{n}</span></button>)}
+                                    </div>
+                                    <div className="relative md:w-60"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Casier, pickUpId, note…" className={`${inputCls} pl-9`} /></div>
+                                </div>
+                                <div className="overflow-auto max-h-[68vh] thin-scroll">
+                                    <table className="w-full text-sm text-left">
+                                        <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                            <tr>{['Source', 'pickUpId initial', 'Cible', 'Déplacé', 'pickUpId réattribué', 'Note'].map((h) => <th key={h} className="px-4 py-3 font-semibold uppercase tracking-wide text-[11px]">{h}</th>)}</tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                            {list.map((it) => {
+                                                const t = it.tgt, dup = t && usedBy[t.id] > 1;
+                                                return (
+                                                    <tr key={it.id} className={`align-top ${it.reassigned ? 'opacity-60' : ''}`}>
+                                                        <td className="px-4 py-2.5">
+                                                            <div className="font-bold font-mono">#{pad(it.id)}</div>
+                                                            <div className="text-[11px] text-slate-500">{rackLabel(it.rack)} · {it.area || '?'} · {it.size || '?'}</div>
+                                                            {it.srcWarns.map((w, i) => <div key={i} className="text-[11px] text-amber-600 dark:text-amber-400">{w}</div>)}
+                                                        </td>
+                                                        <td className="px-4 py-2.5">
+                                                            {it.pickUpId ? (
+                                                                <button onClick={() => copy(it.pickUpId)} title="Copier le pickUpId" className="group flex items-center gap-1.5 font-mono text-xs hover:text-indigo-600">{it.pickUpId}<Icon n="copy" className="w-3.5 h-3.5 opacity-40 group-hover:opacity-100" /></button>
+                                                            ) : <span className="text-xs text-slate-400">—</span>}
+                                                            {it.order && <div className="text-[11px] text-slate-400 mt-0.5">cmd {it.order}</div>}
+                                                        </td>
+                                                        <td className="px-4 py-2.5">
+                                                            {edit === it.id ? (
+                                                                <div className="flex items-center gap-1.5">
+                                                                    <input autoFocus list="move-cands" value={editVal} onChange={(e) => setEditVal(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') commitEdit(it); if (e.key === 'Escape') setEdit(null); }} placeholder="0381" className={`${inputCls} w-24 font-mono`} />
+                                                                    <button onClick={() => commitEdit(it)} className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-500/10"><Icon n="check" className="w-4 h-4" /></button>
+                                                                    <button onClick={() => setEdit(null)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"><Icon n="x" className="w-4 h-4" /></button>
+                                                                </div>
+                                                            ) : t ? (
+                                                                <div className="flex items-start gap-2">
+                                                                    <div>
+                                                                        <div className="flex items-center gap-2"><span className="font-bold font-mono">#{pad(t.id)}</span>
+                                                                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ring-1 ring-inset ${lvlCls[dup ? 'bad' : t.level]}`}>{dup ? 'Doublon' : t.level === 'ok' ? 'OK' : t.level === 'warn' ? 'Attention' : 'Problème'}</span>
+                                                                            {t.manual && <span className="text-[10px] text-slate-400 uppercase">manuelle</span>}</div>
+                                                                        <div className="text-[11px] text-slate-500">{rackLabel(t.rack)} · {t.area || '?'} · {t.size || '?'}</div>
+                                                                        {t.warns.map((w, i) => <div key={i} className={`text-[11px] ${t.level === 'bad' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>{w}</div>)}
+                                                                        {dup && <div className="text-[11px] text-red-600 dark:text-red-400">Cible utilisée par {usedBy[t.id]} lignes</div>}
+                                                                    </div>
+                                                                    {!it.moved && <button onClick={() => { setEdit(it.id); setEditVal(pad(t.id)); }} title="Changer la cible" className="p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800"><Icon n="edit" className="w-4 h-4" /></button>}
+                                                                </div>
+                                                            ) : (
+                                                                <button onClick={() => { setEdit(it.id); setEditVal(''); }} className="px-2.5 py-1 rounded-lg text-xs font-medium text-red-600 border border-dashed border-red-300 dark:border-red-500/40 hover:bg-red-50 dark:hover:bg-red-500/10">Aucune cible · saisir à la main</button>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-4 py-2.5">
+                                                            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={!!it.moved} disabled={!t || (!!it.reassigned)} onChange={(e) => patch(it.id, (x) => ({ ...x, moved: e.target.checked ? Date.now() : 0 }))} className="w-4 h-4 accent-indigo-600" />
+                                                                <span className="text-[11px] text-slate-500 tnum">{it.moved ? fmtD(it.moved) : ''}</span></label>
+                                                        </td>
+                                                        <td className="px-4 py-2.5">
+                                                            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={!!it.reassigned} disabled={!it.moved} onChange={(e) => patch(it.id, (x) => ({ ...x, reassigned: e.target.checked ? Date.now() : 0 }))} className="w-4 h-4 accent-emerald-600" />
+                                                                <span className="text-[11px] text-slate-500 tnum">{it.reassigned ? fmtD(it.reassigned) : ''}</span></label>
+                                                        </td>
+                                                        <td className="px-4 py-2.5"><input value={it.note || ''} onChange={(e) => patch(it.id, (x) => ({ ...x, note: e.target.value }))} placeholder="…" className="w-36 px-2 py-1 text-xs rounded-lg bg-transparent border border-transparent hover:border-slate-200 dark:hover:border-slate-700 focus:border-indigo-400 focus:outline-none" /></td>
+                                                    </tr>
+                                                );
+                                            })}
+                                            {list.length === 0 && <tr><td colSpan="6" className="text-center py-10 text-slate-500">{items.length === 0 ? 'Aucune subdivision pleine sur cet étage.' : 'Aucune ligne.'}</td></tr>}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <datalist id="move-cands">{candidates.slice(0, 400).map((c) => <option key={c.id} value={pad(c.id)}>{`${c.area} ${c.size} · rack ${c.rack}`}</option>)}</datalist>
+                            </div>
+                        </>
+                    )}
+                </div>
+            );
         }
 
         const REPORT_SECTIONS = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d\u2019occupation'], ['incoh', 'Incohérences']];
@@ -1513,6 +1719,10 @@
             validatedRef.current = validated;
             const toastTimer = useRef(null);
             const [tab, setTab] = useState('pannes');
+            const [page, setPage] = useState(() => store.get('sync_page') || 'analyse');
+            useEffect(() => { store.set('sync_page', page); }, [page]);
+            const [moves, setMoves] = useState(() => { try { return JSON.parse(store.get('sync_moves') || '{}') || {}; } catch (e) { return {}; } });
+            const setPlan = (pl) => setMoves((m) => { const n = { ...m }; if (pl) n[machineKey] = pl; else delete n[machineKey]; store.set('sync_moves', JSON.stringify(n)); return n; });
             const [cfg, setCfg] = useState(() => { try { return JSON.parse(store.get('sync_relay') || '{}') || {}; } catch (e) { return {}; } });
             const [notionStore, setNotionStore] = useState(() => { try { return JSON.parse(store.get('sync_notion_pages') || 'null'); } catch (e) { return null; } });
             const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1551,18 +1761,19 @@
 
             const webStatus = !webData.trim() ? { tone: 'idle', label: 'En attente', detail: 'Collez le JSON ou déposez un fichier' }
                 : webP.pages === 0 ? { tone: 'err', label: 'Illisible', detail: 'JSON invalide' }
-                    : webP.count === 0 ? { tone: 'err', label: '0 casier', detail: 'Aucun casier exploitable dans ce JSON' }
-                        : webP.partial ? { tone: 'warn', label: `${webP.count} casiers`, detail: `Export partiel : ${webP.partial.got}/${webP.partial.total} casiers collés (toutes machines) — récupérez les autres pages` }
-                            : { tone: 'ok', label: `${webP.count} casiers`, detail: `${machineName}${webP.machines.length > 1 ? ` · attention : ${webP.machines.length} machines dans l'export (${webP.machines.join(', ')})` : ''}${webP.pages > 1 ? ` · ${webP.pages} pages` : ''}` };
+                : webP.count === 0 ? { tone: 'err', label: '0 casier', detail: 'Aucun casier exploitable dans ce JSON' }
+                : webP.partial ? { tone: 'warn', label: `${webP.count} casiers`, detail: `Export partiel : ${webP.partial.got}/${webP.partial.total} casiers collés (toutes machines) — récupérez les autres pages` }
+                : { tone: 'ok', label: `${webP.count} casiers`, detail: `${machineName}${webP.machines.length > 1 ? ` · attention : ${webP.machines.length} machines dans l'export (${webP.machines.join(', ')})` : ''}${webP.pages > 1 ? ` · ${webP.pages} pages` : ''}` };
 
             const notionStatus = !notionData.trim() ? { tone: 'idle', label: 'En attente', detail: 'Collez le CSV ou déposez un fichier' }
                 : notionP.count === 0 ? { tone: 'err', label: 'Illisible', detail: 'Aucune ligne « Casier N » ou « Rack N »' }
-                    : { tone: 'ok', label: `${notionP.count} lignes`, detail: `${Object.keys(notionP.sub).length} sous-casiers · ${Object.keys(notionP.locker).length} casiers · ${Object.keys(notionP.rack).length} racks` };
+                : { tone: 'ok', label: `${notionP.count} lignes`, detail: `${Object.keys(notionP.sub).length} sous-casiers · ${Object.keys(notionP.locker).length} casiers · ${Object.keys(notionP.rack).length} racks` };
 
             const plcStatus = !plcData.trim() ? { tone: 'idle', label: 'En attente', detail: 'Collez l’export SoMachine ou déposez un fichier' }
                 : plcP.lockers === 0 ? { tone: 'err', label: 'Illisible', detail: 'Aucune variable bkLocker[…].State_SUB[…]' }
-                    : { tone: 'ok', label: `${plcP.count} sous-casiers`, detail: `${plcP.lockers} casiers${plcP.exportDate ? ` · export du ${plcP.exportDate}` : ''}` };
+                : { tone: 'ok', label: `${plcP.count} sous-casiers`, detail: `${plcP.lockers} casiers${plcP.exportDate ? ` · export du ${plcP.exportDate}` : ''}` };
 
+            const moveInv = useMemo(() => (plcP.count ? buildSubInventory(webP, notionP, plcP) : {}), [webP, notionP, plcP]);
             const readyCount = [webStatus, notionStatus, plcStatus].filter((s) => s.tone === 'ok' || s.tone === 'warn').length;
             const signature = `${hashStr(webData)}|${hashStr(notionData)}|${hashStr(plcData)}|${machineKey}`;
 
@@ -1829,6 +2040,11 @@
                                     <p className="text-xs text-slate-500 dark:text-slate-400">Détection d'anomalies WEB · NOTION · AUTOMATE</p>
                                 </div>
                             </div>
+                            <nav className="flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-medium">
+                                {[['analyse', 'Analyse', 'db'], ['move', 'Déplacement', 'swap']].map(([k, l, ic]) => (
+                                    <button key={k} onClick={() => setPage(k)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition ${page === k ? 'bg-white dark:bg-slate-900 shadow-sm text-indigo-600 dark:text-indigo-300' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'}`}><Icon n={ic} className="w-4 h-4" />{l}</button>
+                                ))}
+                            </nav>
                             <div className="flex items-center gap-2 md:gap-3">
                                 {sites.length === 0 ? (
                                     <button onClick={() => setImportOpen(true)} className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-sm font-medium border border-dashed border-slate-300 dark:border-slate-600 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition">Charger les machines</button>
@@ -1842,10 +2058,10 @@
                                         </select>
                                     </label>
                                 )}
-                                <button onClick={run}
+                                {page === 'analyse' && <button onClick={run}
                                     className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm text-white bg-gradient-to-br from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 shadow-md shadow-indigo-500/30 active:scale-[.98] transition">
                                     <Icon n="play" className="w-5 h-5" />Lancer l'analyse
-                                </button>
+                                </button>}
                                 <button onClick={() => setImportOpen(true)} title="Importer les racks et casiers d'un site depuis Notion"
                                     className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
                                     <Icon n="refresh" className={`w-4 h-4 ${importing ? 'animate-spin' : ''}`} /><span className="hidden md:inline">{(sites.find((x) => x.id === siteId) || {}).name ? 'Notion · ' + sites.find((x) => x.id === siteId).name : 'Importer Notion'}</span>
@@ -1876,8 +2092,9 @@
                             </div>
                         </section>
 
+                        {page === 'move' && <MovePanel inv={moveInv} plan={moves[machineKey] || null} setPlan={setPlan} machineName={machineName} machineFile={machineFile} showToast={showToast} webPartial={webP.partial} ready={plcP.count > 0 && webP.count > 0} />}
                         {/* ---------- Résultats + Historique ---------- */}
-                        <section className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
+                        {page === 'analyse' && <section className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
                             <div className="space-y-4">
                                 <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">2 · Résultats</h2>
 
@@ -1915,126 +2132,126 @@
                                         </div>
 
                                         {tab === 'inv' ? <InvPanel rows={invRows} machine={result.machineFile} showToast={showToast} /> : tab === 'racks' ? <RackPanel rk={result.rk} machine={result.machineFile} vmap={validated[rkMapKey] || {}} onValidate={(l) => markRack(l, true)} onReopen={(l) => markRack(l, false)} onEdit={(a) => setEditRow({ id: -1, locker: -1, sub: '', rack: a.code, title: `Rack ${rackLabel(a.code)}` })} showToast={showToast} /> : tab === 'incoh' ? <IncPanel inc={result.inc} machine={result.machineFile} vmap={validated[incMapKey] || {}} onValidate={(l) => markInc(l, true)} onReopen={(l) => markInc(l, false)} showToast={showToast} /> : tab === 'ecarts' ? <OccPanel occ={result.occ} machine={result.machineFile} vmap={validated[occKey] || {}} onValidate={(l) => markOcc(l, true)} onReopen={(l) => markOcc(l, false)} showToast={showToast} /> : (<>
-                                            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                                                <Kpi label="À traiter" value={view.active.length} tone={view.active.length ? 'bad' : 'good'}
-                                                    sub={(view.done.length ? `${view.done.length} validée(s) · ` : '') + (result.hasPrev ? `${result.newIds.size} nouvelle(s) · ${result.resolved} résolue(s) vs précédente` : 'Première analyse de cette machine')} />
-                                                <Kpi label="Sous-casiers croisés" value={result.total} sub={`${result.machineName} · ${result.sources}/3 sources`} />
-                                                <Kpi label="Taux d'anomalie" value={result.total ? (view.active.length / result.total * 100).toFixed(1) + ' %' : '—'} tone={view.active.length ? 'bad' : 'good'} sub={`Analyse du ${result.ranAt}`} />
-                                                <Kpi label="Alertes par système">
-                                                    <div className="space-y-1.5">
-                                                        {SYSTEMS.map((s) => (
-                                                            <div key={s} className="flex items-center justify-between text-sm">
-                                                                <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300"><span className={`w-2 h-2 rounded-full ${ACCENT[s].dot}`}></span>{SYS_LABEL[s]}</span>
-                                                                <span className="font-bold tnum">{view.perSystem[s]}</span>
-                                                            </div>
-                                                        ))}
-                                                    </div>
-                                                </Kpi>
-                                            </div>
-
-                                            <div className={`${CARD} overflow-hidden`}>
-                                                {result.anomalies.length === 0 ? (
-                                                    <div className="py-14 text-center">
-                                                        <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-500 flex items-center justify-center"><Icon n="check" className="w-8 h-8" /></div>
-                                                        <p className="mt-4 font-semibold text-emerald-600 dark:text-emerald-400">Aucune anomalie critique</p>
-                                                        <p className="text-sm text-slate-500 dark:text-slate-400">Les trois systèmes sont alignés.</p>
-                                                    </div>
-                                                ) : (
-                                                    <>
-                                                        <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 space-y-3">
-                                                            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                                                                <div className="flex items-center gap-2">
-                                                                    {showingDone
-                                                                        ? <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">{view.done.length} ligne(s) validée(s)</h3></>
-                                                                        : view.active.length > 0
-                                                                            ? <><Icon n="alert" className="w-6 h-6 text-red-500" /><h3 className="font-bold text-red-600 dark:text-red-400">{view.active.length} anomalie(s) à traiter</h3></>
-                                                                            : <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">Tout est traité</h3></>}
-                                                                    {rows.length !== (showingDone ? view.done.length : view.active.length) && <span className="text-xs text-slate-500">· {rows.length} affichée(s)</span>}
-                                                                </div>
-                                                                <div className="flex items-center gap-2">
-                                                                    <div className="relative flex-1 md:w-60">
-                                                                        <Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                                                                        <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Casier, rack, commentaire…"
-                                                                            className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400/60" />
-                                                                    </div>
-                                                                    <button onClick={copyIds} title="Copier les IDs affichés" className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="copy" className="w-4 h-4" /></button>
-                                                                    <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
-                                                                        <Icon n="download" className="w-4 h-4" />CSV
-                                                                    </button>
-                                                                </div>
-                                                            </div>
-                                                            <div className="flex flex-wrap gap-2">
-                                                                {filterDefs.map((f) => (
-                                                                    <button key={f.k} onClick={() => setFilter(f.k)}
-                                                                        className={`px-3 py-1 rounded-full text-xs font-medium border transition ${filter === f.k
-                                                                            ? 'bg-indigo-600 text-white border-indigo-600'
-                                                                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`}>
-                                                                        {f.label} <span className="opacity-70 tnum">{f.n}</span>
-                                                                    </button>
-                                                                ))}
-                                                            </div>
-                                                            {selectedRows.length > 0 && (
-                                                                <div className="pop flex flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30">
-                                                                    <span className="text-sm font-medium text-indigo-700 dark:text-indigo-200 tnum">{selectedRows.length} sélectionnée(s)</span>
-                                                                    {showingDone
-                                                                        ? <button onClick={() => reopenRows(selectedRows)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition"><Icon n="undo" className="w-4 h-4" />Rouvrir la sélection</button>
-                                                                        : <button onClick={() => validateRows(selectedRows)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 transition"><Icon n="tick" className="w-4 h-4" />Valider la sélection</button>}
-                                                                    <button onClick={() => setSelected(new Set())} className="text-sm text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition">Désélectionner</button>
-                                                                </div>
-                                                            )}
-                                                            {showingDone && view.done.length > 0 && selectedRows.length === 0 && (
-                                                                <button onClick={() => reopenRows(view.done)} className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-300 underline underline-offset-2">Tout rouvrir</button>
-                                                            )}
+                                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                                            <Kpi label="À traiter" value={view.active.length} tone={view.active.length ? 'bad' : 'good'}
+                                                sub={(view.done.length ? `${view.done.length} validée(s) · ` : '') + (result.hasPrev ? `${result.newIds.size} nouvelle(s) · ${result.resolved} résolue(s) vs précédente` : 'Première analyse de cette machine')} />
+                                            <Kpi label="Sous-casiers croisés" value={result.total} sub={`${result.machineName} · ${result.sources}/3 sources`} />
+                                            <Kpi label="Taux d'anomalie" value={result.total ? (view.active.length / result.total * 100).toFixed(1) + ' %' : '—'} tone={view.active.length ? 'bad' : 'good'} sub={`Analyse du ${result.ranAt}`} />
+                                            <Kpi label="Alertes par système">
+                                                <div className="space-y-1.5">
+                                                    {SYSTEMS.map((s) => (
+                                                        <div key={s} className="flex items-center justify-between text-sm">
+                                                            <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300"><span className={`w-2 h-2 rounded-full ${ACCENT[s].dot}`}></span>{SYS_LABEL[s]}</span>
+                                                            <span className="font-bold tnum">{view.perSystem[s]}</span>
                                                         </div>
+                                                    ))}
+                                                </div>
+                                            </Kpi>
+                                        </div>
 
-                                                        <div className="overflow-auto max-h-[62vh] thin-scroll">
-                                                            <table className="w-full text-sm text-left">
-                                                                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                                                                    <tr>
-                                                                        <th className="pl-4 pr-0 py-3 w-8"><input type="checkbox" checked={allSelected} onChange={toggleAll} disabled={rows.length === 0} aria-label="Tout sélectionner" className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></th>
-                                                                        <Th k="id">Casier</Th>
-                                                                        <Th k="web">WEB</Th>
-                                                                        <Th k="notion">NOTION</Th>
-                                                                        <Th k="plc">AUTOMATE</Th>
-                                                                        <Th k="critCount">Alignement</Th>
-                                                                        <th className="px-4 py-3 w-px"></th>
+                                        <div className={`${CARD} overflow-hidden`}>
+                                            {result.anomalies.length === 0 ? (
+                                                <div className="py-14 text-center">
+                                                    <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-500 flex items-center justify-center"><Icon n="check" className="w-8 h-8" /></div>
+                                                    <p className="mt-4 font-semibold text-emerald-600 dark:text-emerald-400">Aucune anomalie critique</p>
+                                                    <p className="text-sm text-slate-500 dark:text-slate-400">Les trois systèmes sont alignés.</p>
+                                                </div>
+                                            ) : (
+                                                <>
+                                                    <div className="p-4 border-b border-slate-200/80 dark:border-slate-800 space-y-3">
+                                                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                                            <div className="flex items-center gap-2">
+                                                                {showingDone
+                                                                    ? <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">{view.done.length} ligne(s) validée(s)</h3></>
+                                                                    : view.active.length > 0
+                                                                        ? <><Icon n="alert" className="w-6 h-6 text-red-500" /><h3 className="font-bold text-red-600 dark:text-red-400">{view.active.length} anomalie(s) à traiter</h3></>
+                                                                        : <><Icon n="check" className="w-6 h-6 text-emerald-500" /><h3 className="font-bold text-emerald-600 dark:text-emerald-400">Tout est traité</h3></>}
+                                                                {rows.length !== (showingDone ? view.done.length : view.active.length) && <span className="text-xs text-slate-500">· {rows.length} affichée(s)</span>}
+                                                            </div>
+                                                            <div className="flex items-center gap-2">
+                                                                <div className="relative flex-1 md:w-60">
+                                                                    <Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                                                    <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Casier, rack, commentaire…"
+                                                                        className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400/60" />
+                                                                </div>
+                                                                <button onClick={copyIds} title="Copier les IDs affichés" className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="copy" className="w-4 h-4" /></button>
+                                                                <button onClick={exportCsv} className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+                                                                    <Icon n="download" className="w-4 h-4" />CSV
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                        <div className="flex flex-wrap gap-2">
+                                                            {filterDefs.map((f) => (
+                                                                <button key={f.k} onClick={() => setFilter(f.k)}
+                                                                    className={`px-3 py-1 rounded-full text-xs font-medium border transition ${filter === f.k
+                                                                        ? 'bg-indigo-600 text-white border-indigo-600'
+                                                                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'}`}>
+                                                                    {f.label} <span className="opacity-70 tnum">{f.n}</span>
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                        {selectedRows.length > 0 && (
+                                                            <div className="pop flex flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30">
+                                                                <span className="text-sm font-medium text-indigo-700 dark:text-indigo-200 tnum">{selectedRows.length} sélectionnée(s)</span>
+                                                                {showingDone
+                                                                    ? <button onClick={() => reopenRows(selectedRows)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition"><Icon n="undo" className="w-4 h-4" />Rouvrir la sélection</button>
+                                                                    : <button onClick={() => validateRows(selectedRows)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 transition"><Icon n="tick" className="w-4 h-4" />Valider la sélection</button>}
+                                                                <button onClick={() => setSelected(new Set())} className="text-sm text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition">Désélectionner</button>
+                                                            </div>
+                                                        )}
+                                                        {showingDone && view.done.length > 0 && selectedRows.length === 0 && (
+                                                            <button onClick={() => reopenRows(view.done)} className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-300 underline underline-offset-2">Tout rouvrir</button>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="overflow-auto max-h-[62vh] thin-scroll">
+                                                        <table className="w-full text-sm text-left">
+                                                            <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                                                <tr>
+                                                                    <th className="pl-4 pr-0 py-3 w-8"><input type="checkbox" checked={allSelected} onChange={toggleAll} disabled={rows.length === 0} aria-label="Tout sélectionner" className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></th>
+                                                                    <Th k="id">Casier</Th>
+                                                                    <Th k="web">WEB</Th>
+                                                                    <Th k="notion">NOTION</Th>
+                                                                    <Th k="plc">AUTOMATE</Th>
+                                                                    <Th k="critCount">Alignement</Th>
+                                                                    <th className="px-4 py-3 w-px"></th>
+                                                                </tr>
+                                                            </thead>
+                                                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                                                {rows.map((a) => (
+                                                                    <tr key={a.id} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${selected.has(a.id) ? 'bg-indigo-50/60 dark:bg-indigo-500/5' : ''} ${showingDone ? 'opacity-75' : ''}`}>
+                                                                        <td className="pl-4 pr-0 py-2.5"><input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleOne(a.id)} aria-label={`Sélectionner #${a.id}`} className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></td>
+                                                                        <td className="px-4 py-2.5">
+                                                                            <div className="flex items-center gap-2">
+                                                                                <span className="font-bold tnum">#{a.id}</span>
+                                                                                {isChanged(a) && <span title="Les états ont changé depuis la validation" className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">Modifié</span>}
+                                                                                {showingDone && vmap[a.id] && <span className="text-[10px] text-slate-400 tnum">validée le {fmtTs(vmap[a.id].ts)}</span>}
+                                                                                {result.newIds.has(a.id) && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">Nouveau</span>}
+                                                                            </div>
+                                                                            <div className="text-xs text-slate-500 dark:text-slate-400">Casier {a.locker} · sous-casier {a.sub}{a.rack ? ` · rack ${a.rack}` : ''}</div>
+                                                                            {a.comment && <div className="text-xs italic text-amber-700 dark:text-amber-300/90 max-w-[260px] truncate" title={a.comment}>{a.comment}</div>}
+                                                                        </td>
+                                                                        <td className="px-4 py-2.5"><StateBadge sys="web" state={a.web} /></td>
+                                                                        <td className="px-4 py-2.5"><StateBadge sys="notion" state={a.notion} />{a.notionVia && <div className="mt-0.5 text-[10px] text-slate-400">via rack {a.notionVia}</div>}</td>
+                                                                        <td className="px-4 py-2.5"><StateBadge sys="plc" state={a.plc} /></td>
+                                                                        <td className="px-4 py-2.5"><Dots a={a} /></td>
+                                                                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                                                                            {!showingDone && <button onClick={() => setEditRow(a)} title="Modifier l'état dans Notion" className="inline-flex items-center gap-1.5 mr-2 text-xs font-medium px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="edit" className="w-3.5 h-3.5" />Notion</button>}
+                                                                            {showingDone
+                                                                                ? <button onClick={() => reopenRows([a])} className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="undo" className="w-3.5 h-3.5" />Rouvrir</button>
+                                                                                : <button onClick={() => validateRows([a])} title="Marquer comme corrigé" className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/10 ring-1 ring-inset ring-emerald-200 dark:ring-emerald-500/30 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition"><Icon n="tick" className="w-3.5 h-3.5" />Valider</button>}
+                                                                        </td>
                                                                     </tr>
-                                                                </thead>
-                                                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                                                                    {rows.map((a) => (
-                                                                        <tr key={a.id} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${selected.has(a.id) ? 'bg-indigo-50/60 dark:bg-indigo-500/5' : ''} ${showingDone ? 'opacity-75' : ''}`}>
-                                                                            <td className="pl-4 pr-0 py-2.5"><input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleOne(a.id)} aria-label={`Sélectionner #${a.id}`} className="w-4 h-4 rounded accent-indigo-600 cursor-pointer" /></td>
-                                                                            <td className="px-4 py-2.5">
-                                                                                <div className="flex items-center gap-2">
-                                                                                    <span className="font-bold tnum">#{a.id}</span>
-                                                                                    {isChanged(a) && <span title="Les états ont changé depuis la validation" className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">Modifié</span>}
-                                                                                    {showingDone && vmap[a.id] && <span className="text-[10px] text-slate-400 tnum">validée le {fmtTs(vmap[a.id].ts)}</span>}
-                                                                                    {result.newIds.has(a.id) && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">Nouveau</span>}
-                                                                                </div>
-                                                                                <div className="text-xs text-slate-500 dark:text-slate-400">Casier {a.locker} · sous-casier {a.sub}{a.rack ? ` · rack ${a.rack}` : ''}</div>
-                                                                                {a.comment && <div className="text-xs italic text-amber-700 dark:text-amber-300/90 max-w-[260px] truncate" title={a.comment}>{a.comment}</div>}
-                                                                            </td>
-                                                                            <td className="px-4 py-2.5"><StateBadge sys="web" state={a.web} /></td>
-                                                                            <td className="px-4 py-2.5"><StateBadge sys="notion" state={a.notion} />{a.notionVia && <div className="mt-0.5 text-[10px] text-slate-400">via rack {a.notionVia}</div>}</td>
-                                                                            <td className="px-4 py-2.5"><StateBadge sys="plc" state={a.plc} /></td>
-                                                                            <td className="px-4 py-2.5"><Dots a={a} /></td>
-                                                                            <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                                                                                {!showingDone && <button onClick={() => setEditRow(a)} title="Modifier l'état dans Notion" className="inline-flex items-center gap-1.5 mr-2 text-xs font-medium px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="edit" className="w-3.5 h-3.5" />Notion</button>}
-                                                                                {showingDone
-                                                                                    ? <button onClick={() => reopenRows([a])} className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="undo" className="w-3.5 h-3.5" />Rouvrir</button>
-                                                                                    : <button onClick={() => validateRows([a])} title="Marquer comme corrigé" className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/10 ring-1 ring-inset ring-emerald-200 dark:ring-emerald-500/30 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition"><Icon n="tick" className="w-3.5 h-3.5" />Valider</button>}
-                                                                            </td>
-                                                                        </tr>
-                                                                    ))}
-                                                                    {rows.length === 0 && (
-                                                                        <tr><td colSpan="7" className="text-center py-10 text-slate-500">{!showingDone && view.active.length === 0 ? 'Toutes les anomalies ont été validées.' : 'Aucun résultat pour ces filtres.'}</td></tr>
-                                                                    )}
-                                                                </tbody>
-                                                            </table>
-                                                        </div>
-                                                    </>
-                                                )}
-                                            </div>
+                                                                ))}
+                                                                {rows.length === 0 && (
+                                                                    <tr><td colSpan="7" className="text-center py-10 text-slate-500">{!showingDone && view.active.length === 0 ? 'Toutes les anomalies ont été validées.' : 'Aucun résultat pour ces filtres.'}</td></tr>
+                                                                )}
+                                                            </tbody>
+                                                        </table>
+                                                    </div>
+                                                </>
+                                            )}
+                                        </div>
                                         </>)}
                                     </div>
                                 )}
@@ -2080,7 +2297,7 @@
                                     )}
                                 </div>
                             </aside>
-                        </section>
+                        </section>}
                     </main>
 
                     {reportTs && history.find((e) => e.ts === reportTs) && <ReportModal entry={history.find((e) => e.ts === reportTs)} machineFile={machineFile} onClose={() => setReportTs(null)} onDelete={deleteEntry} />}
@@ -2101,5 +2318,4 @@
         root.render(<App />);
     </script>
 </body>
-
 </html>
