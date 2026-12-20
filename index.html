@@ -598,6 +598,7 @@
             play: 'M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664zM21 12a9 9 0 11-18 0 9 9 0 0118 0z',
             sun: 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z',
             moon: 'M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z',
+            grid: 'M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v6H4zM14 15h6v6h-6z',
             arrow: 'M14 5l7 7m0 0l-7 7m7-7H3',
             swap: 'M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4',
             copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z',
@@ -1719,6 +1720,183 @@
             return new Promise((res) => cv.toBlob((b) => { const u = URL.createObjectURL(b), a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1500); res(); }, 'image/png'));
         }
 
+        // ---- Plan des racks : vue façon synoptique automate (côté 1 à gauche, côté 2 en miroir à droite)
+        const ZONE = { HT: { n: 'Dry', c: '#fde047' }, MT: { n: 'Fresh', c: '#86efac' }, LT: { n: 'Freeze', c: '#67e8f9' } };
+        const rackParts = (code) => { const m = /^([12])([12])(\d{1,2})(\d)$/.exec(code || ''); return m ? { A: +m[1], B: +m[2], C: +m[3], D: +m[4] } : null; };
+        function RackMap({ plc, web, notion, anoLockers, anoRacks, plan, hasResult }) {
+            const racks = plc.racks || {};
+            const floors = useMemo(() => [...new Set(Object.keys(racks).map((c) => (rackParts(c) || {}).B).filter(Boolean))].sort(), [racks]);
+            const [floor, setFloor] = useState(1);
+            const [sel, setSel] = useState(null);
+            const [q, setQ] = useState('');
+            const [showAno, setShowAno] = useState(true);
+            const [showMove, setShowMove] = useState(true);
+            const [msg, setMsg] = useState('');
+            useEffect(() => { if (floors.length && !floors.includes(floor)) setFloor(floors[0]); }, [floors]);
+            useEffect(() => { if (sel) { const el = document.getElementById('rk-' + sel); if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } }, [sel]);
+            const lockerAgg = (L) => {
+                const pi = plc.info[L]; if (!pi) return null;
+                const n = pi.numSub || 0; let full = 0, ko = 0;
+                for (let k = 0; k < n; k++) { const st = plc.map[L * 10 + k]; if (st === 'b2') full++; else if (st === 'ko' || st === 'dirty') ko++; }
+                return { pi, n, full, ko };
+            };
+            const mv = useMemo(() => {
+                const src = {}, tgt = {};
+                if (plan) plan.items.forEach((it) => { const a = Math.floor(it.id / 10); src[a] = (src[a] || 0) + 1; if (it.tgt) { const b = Math.floor(it.tgt.id / 10); tgt[b] = (tgt[b] || 0) + 1; } });
+                return { src, tgt };
+            }, [plan]);
+            const stats = useMemo(() => {
+                const o = {};
+                floors.forEach((f) => { o[f] = { n: 0, EP: 0, EL: 0, KO: 0, FP: 0, ano: 0 }; });
+                Object.keys(racks).forEach((c) => { const r = racks[c], pt = rackParts(c); if (!pt || !o[pt.B]) return; const t = o[pt.B]; t.n++; if (t[r.state] != null) t[r.state]++; if (anoRacks.has(c) || (r.locker > 0 && anoLockers.has(r.locker))) t.ano++; });
+                return o;
+            }, [racks, floors, anoRacks, anoLockers]);
+            const maxC = useMemo(() => Math.max(0, ...Object.keys(racks).map((c) => { const pt = rackParts(c); return pt && pt.B === floor ? pt.C : 0; })), [racks, floor]);
+            const search = () => {
+                const t = q.trim().toUpperCase(); if (!t) return;
+                let code = null;
+                if (/^\d{1,3}$/.test(t)) { const L = +t; code = Object.keys(racks).find((c) => racks[c].locker === L) || null; if (!code) { setMsg(`Casier ${L} : introuvable dans un rack`); return; } }
+                else { const k = normalizeRack(t); if (racks[k]) code = k; else { setMsg(`Rack ${t} : introuvable`); return; } }
+                setMsg(''); setFloor(rackParts(code).B); setSel(code);
+            };
+            const zc = (r, pi) => (ZONE[r.area] || ZONE[pi && pi.area] || { n: '?', c: '#e2e8f0' });
+            const stCls = { EP: 'bg-white text-slate-800', EL: 'bg-slate-300 text-slate-600', KO: 'bg-red-500 text-white', FP: 'bg-fuchsia-300 text-slate-900' };
+            const group = (code, mirror) => {
+                const r = racks[code], pt = rackParts(code);
+                if (!r) return <div key={code} className="h-8 rounded-md border border-dashed border-slate-200 dark:border-slate-800" title={`Rack ${code} : non existant`}></div>;
+                const L = r.locker, agg = L > 0 ? lockerAgg(L) : null, z = zc(r, agg && agg.pi);
+                const ano = anoRacks.has(code) || (L > 0 && anoLockers.has(L));
+                const lockerKo = agg && agg.n > 0 && agg.ko === agg.n;
+                const empty = r.state === 'EL' || L === 0;
+                const cells = [
+                    <div key="r" style={{ background: z.c }} className="flex items-center justify-center font-mono text-[11px] font-bold text-slate-900">[{pt.A},{pt.B},{pt.C},{pt.D}]</div>,
+                    <div key="s" className={`flex items-center justify-center font-semibold ${stCls[r.state] || 'bg-amber-200 text-slate-900'}`}>{r.state || '?'}</div>,
+                    <div key="l" style={{ background: empty ? undefined : lockerKo ? '#ef4444' : z.c }} className={`relative flex items-center justify-center font-bold tnum ${empty ? 'bg-slate-200 dark:bg-slate-700' : lockerKo ? 'text-white' : 'text-slate-900'}`}>
+                        {!empty && L}
+                        {showMove && mv.src[L] > 0 && <span className="absolute -top-0.5 left-0 px-1 rounded-sm bg-indigo-600 text-white text-[9px] font-bold leading-3" title={`${mv.src[L]} course(s) à déplacer depuis ce casier`}>D{mv.src[L]}</span>}
+                        {showMove && mv.tgt[L] > 0 && <span className="absolute -bottom-0.5 left-0 px-1 rounded-sm bg-emerald-600 text-white text-[9px] font-bold leading-3" title={`${mv.tgt[L]} course(s) à recevoir dans ce casier`}>A{mv.tgt[L]}</span>}
+                    </div>,
+                    <div key="z" className={`relative flex items-center justify-center overflow-hidden text-slate-900 ${empty ? 'bg-slate-200 dark:bg-slate-700' : 'bg-white'}`}>
+                        {!empty && agg && agg.n > 0 && <span className="absolute inset-y-0 left-0 bg-green-500/80" style={{ width: `${(agg.full / agg.n) * 100}%` }}></span>}
+                        {!empty && agg && agg.n > 0 && <span className="absolute inset-y-0 right-0 bg-red-500/90" style={{ width: `${(agg.ko / agg.n) * 100}%` }}></span>}
+                        <span className="relative font-semibold">{!empty && agg ? agg.pi.size : ''}</span>
+                    </div>
+                ];
+                const order = mirror ? cells.slice().reverse() : cells;
+                const tip = `Rack ${rackLabel(code)} · ${r.state}${L ? ` · casier ${L}` : ''}${agg ? ` · ${agg.pi.size} · ${agg.full}/${agg.n} plein(s)${agg.ko ? ` · ${agg.ko} KO` : ''}` : ''}`;
+                return (
+                    <button key={code} id={'rk-' + code} onClick={() => setSel(code)} title={tip} style={{ gridTemplateColumns: mirror ? 'minmax(0,2fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,1.5fr)' : 'minmax(0,1.5fr) minmax(0,.8fr) minmax(0,1fr) minmax(0,2fr)' }}
+                        className={`grid h-8 text-[12px] overflow-hidden rounded-md border border-slate-900/70 dark:border-slate-500 transition ${sel === code ? 'ring-4 ring-indigo-500 z-10 scale-[1.02]' : 'hover:ring-2 hover:ring-indigo-300'} ${showAno && ano ? 'outline outline-[3px] outline-red-500 outline-offset-[-1px]' : ''}`}>
+                        {order}
+                    </button>
+                );
+            };
+            const rows = [];
+            for (let C = maxC; C >= 1; C--) for (let D = 3; D >= 1; D--) rows.push({ C, D });
+            const selR = sel ? racks[sel] : null, selPt = sel ? rackParts(sel) : null;
+            const selAgg = selR && selR.locker > 0 ? lockerAgg(selR.locker) : null;
+            const lg = (c, t) => <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"><span className="w-3.5 h-3.5 rounded-sm border border-slate-400/60" style={{ background: c }}></span>{t}</span>;
+            if (!floors.length) return <div className={`${CARD} py-16 px-6 text-center text-sm text-slate-500`}>Chargez l'export AUTOMATE (PLC.csv avec bkRack) pour afficher le plan des racks.</div>;
+            const st = stats[floor] || {};
+            return (
+                <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_350px] gap-6 items-start pop">
+                    <div className="space-y-4 min-w-0">
+                        <div className={`${CARD} p-4 flex flex-wrap items-center gap-3`}>
+                            <div className="flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-medium">
+                                {floors.map((f) => <button key={f} onClick={() => setFloor(f)} className={`px-4 py-1.5 rounded-lg transition ${floor === f ? 'bg-white dark:bg-slate-900 shadow-sm text-indigo-600 dark:text-indigo-300' : 'text-slate-500'}`}>Étage {f}{stats[f].ano > 0 && showAno && <span className="ml-1.5 px-1.5 rounded-full bg-red-500 text-white text-[10px] font-bold">{stats[f].ano}</span>}</button>)}
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <div className="relative"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') search(); }} placeholder="Casier 82 ou rack 11A3…" className={`${inputCls} pl-9 w-52`} /></div>
+                                <button onClick={search} className="px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition">Localiser</button>
+                                {msg && <span className="text-xs text-red-500">{msg}</span>}
+                            </div>
+                            <div className="ml-auto flex items-center gap-4 text-xs">
+                                <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={showAno} onChange={(e) => setShowAno(e.target.checked)} className="accent-red-500" />Anomalies</label>
+                                <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={showMove} onChange={(e) => setShowMove(e.target.checked)} className="accent-indigo-600" />Déplacement</label>
+                            </div>
+                        </div>
+                        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                            <Kpi label="Racks" value={st.n || 0} />
+                            <Kpi label="Pleins (EP)" value={st.EP || 0} />
+                            <Kpi label="Libres (EL)" value={st.EL || 0} />
+                            <Kpi label="KO / FP" value={`${st.KO || 0} / ${st.FP || 0}`} tone={st.KO || st.FP ? 'bad' : 'good'} />
+                            <Kpi label="Avec anomalie" value={hasResult ? st.ano || 0 : '—'} tone={st.ano ? 'bad' : 'good'} sub={hasResult ? '' : "Lancez l'analyse"} />
+                        </div>
+                        <div className={`${CARD} p-4 overflow-x-auto thin-scroll`}>
+                            <div className="min-w-[880px] max-w-[1100px] mx-auto">
+                                <div className="grid grid-cols-2 gap-6 mb-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-400 text-center"><span>Côté 1</span><span>Côté 2</span></div>
+                                <div className="space-y-[3px]">
+                                    {rows.map(({ C, D }) => (
+                                        <div key={`${C}-${D}`} className={`grid grid-cols-2 gap-6 ${D === 3 && C !== maxC ? 'pt-2' : ''}`}>
+                                            {group(`1${floor}${C}${D}`, false)}
+                                            {group(`2${floor}${C}${D}`, true)}
+                                        </div>
+                                    ))}
+                                </div>
+                                <div className="grid grid-cols-2 gap-6 mt-1.5 text-[11px] font-bold text-slate-500 text-center">
+                                    <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.5fr) minmax(0,.8fr) minmax(0,1fr) minmax(0,2fr)' }}><span>Rack</span><span>État</span><span>Casier</span><span>Taille</span></div>
+                                    <div className="grid" style={{ gridTemplateColumns: 'minmax(0,2fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,1.5fr)' }}><span>Taille</span><span>Casier</span><span>État</span><span>Rack</span></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex flex-wrap gap-x-5 gap-y-2 px-1">
+                            {lg(ZONE.LT.c, 'Freeze (LT)')}{lg(ZONE.MT.c, 'Fresh (MT)')}{lg(ZONE.HT.c, 'Dry (HT)')}{lg('#ffffff', 'EP plein')}{lg('#cbd5e1', 'EL libre')}{lg('#ef4444', 'KO')}{lg('#f0abfc', 'FP fermeture porte')}
+                            <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"><span className="w-6 h-3.5 rounded-sm border border-slate-400/60 relative overflow-hidden bg-white"><span className="absolute inset-y-0 left-0 w-2/5 bg-green-500/80"></span><span className="absolute inset-y-0 right-0 w-1/5 bg-red-500/90"></span></span>Taille : vert = subdiv. pleines, rouge = KO</span>
+                            <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"><span className="px-1 rounded-sm bg-indigo-600 text-white text-[9px] font-bold">D</span>départ<span className="px-1 rounded-sm bg-emerald-600 text-white text-[9px] font-bold">A</span>arrivée (plan de déplacement)</span>
+                        </div>
+                    </div>
+
+                    <aside className={`${CARD} p-4 xl:sticky xl:top-24 space-y-4 max-h-[85vh] overflow-y-auto thin-scroll`}>
+                        {!selR ? <p className="text-sm text-slate-400 py-10 text-center">Cliquez sur un rack pour voir le casier et ses subdivisions.</p> : (
+                            <>
+                                <div>
+                                    <div className="flex items-center justify-between">
+                                        <h3 className="font-bold text-lg font-mono">[{selPt.A},{selPt.B},{selPt.C},{selPt.D}]</h3>
+                                        <button onClick={() => setSel(null)} className="p-1 rounded-md text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"><Icon n="x" className="w-4 h-4" /></button>
+                                    </div>
+                                    <p className="text-xs text-slate-500">Rack {rackLabel(sel)} · côté {selPt.A} · étage {selPt.B} · module {selPt.C} · position {selPt.D}</p>
+                                    <div className="mt-2 flex flex-wrap items-center gap-2"><RackStateBadge st={selR.state} />
+                                        <span className="text-xs px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700" style={{ background: zc(selR, selAgg && selAgg.pi).c, color: '#0f172a' }}>{zc(selR, selAgg && selAgg.pi).n} · {selR.area || (selAgg && selAgg.pi.area) || '?'}</span>
+                                        <span className="text-xs text-slate-500">Notion rack : <StateBadge sys="notion" state={notion.rack[sel] != null ? notion.rack[sel] : null} /></span></div>
+                                    <p className="mt-1 text-[11px] text-slate-400 font-mono">PosPick {selR.posPick} · PosDrop {selR.posDrop}</p>
+                                    {anoRacks.has(sel) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Rack à traiter : {anoRacks.get(sel)}</p>}
+                                </div>
+                                {selAgg ? (
+                                    <div>
+                                        <div className="flex items-end justify-between border-t border-slate-200 dark:border-slate-800 pt-3">
+                                            <div><p className="text-[11px] uppercase tracking-wide text-slate-400 font-semibold">Casier</p><p className="text-4xl font-extrabold font-mono leading-none">{String(selR.locker).padStart(3, '0')}</p></div>
+                                            <div className="text-right text-xs text-slate-500"><p>Taille <b className="text-slate-700 dark:text-slate-200">{selAgg.pi.size || '?'}</b></p><p>{selAgg.full}/{selAgg.n} plein(s) · KO {selAgg.ko}</p></div>
+                                        </div>
+                                        {anoLockers.has(selR.locker) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Anomalie(s) active(s) sur : {anoLockers.get(selR.locker).map((i) => '#' + String(i).padStart(4, '0')).join(', ')}</p>}
+                                        <div className="mt-3 space-y-2">
+                                            {Array.from({ length: selAgg.n }, (_, k) => selAgg.n - 1 - k).map((k) => {
+                                                const id = selR.locker * 10 + k, w = web.map[id], nn = notionStateOf(notion, id, sel);
+                                                const mvOut = plan && plan.items.find((it) => it.id === id), mvIn = plan && plan.items.find((it) => it.tgt && it.tgt.id === id);
+                                                return (
+                                                    <div key={k} className="rounded-xl border border-slate-200 dark:border-slate-800 p-2.5">
+                                                        <div className="flex items-center justify-between"><span className="font-mono font-bold text-sm">Subdiv. {k} <span className="text-[11px] font-normal text-slate-400">#{String(id).padStart(4, '0')}</span></span>
+                                                            <StateBadge sys="plc" state={plc.map[id] != null ? plc.map[id] : null} /></div>
+                                                        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500 items-center">
+                                                            <span className="flex items-center gap-1">WEB <StateBadge sys="web" state={w ? w.state : null} /></span>
+                                                            <span className="flex items-center gap-1">Notion <StateBadge sys="notion" state={nn.st} /></span>
+                                                        </div>
+                                                        {w && w.pickUpId && <p className="mt-1 text-[10px] font-mono text-slate-400">pickUpId {w.pickUpId}</p>}
+                                                        {showMove && mvOut && <p className="mt-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">Départ → {mvOut.tgt ? `casier ${String(Math.floor(mvOut.tgt.id / 10)).padStart(3, '0')} · subdiv. ${mvOut.tgt.id % 10} · rack ${mvOut.tgt.rack}` : 'aucune cible'}</p>}
+                                                        {showMove && mvIn && <p className="mt-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">Arrivée ← casier {String(Math.floor(mvIn.id / 10)).padStart(3, '0')} · subdiv. {mvIn.id % 10} · rack {mvIn.rack}</p>}
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                ) : <p className="text-sm text-slate-500 border-t border-slate-200 dark:border-slate-800 pt-3">{selR.state === 'EL' ? 'Rack libre : aucun casier rangé.' : 'Aucun casier dans ce rack.'}</p>}
+                            </>
+                        )}
+                    </aside>
+                </div>
+            );
+        }
+
         const REPORT_SECTIONS = [['pannes', 'Casiers'], ['racks', 'Racks'], ['ecarts', 'Écarts d\u2019occupation'], ['incoh', 'Incohérences']];
         function ReportModal({ entry, machineFile, onClose, onDelete }) {
             const [busy, setBusy] = useState('');
@@ -2022,6 +2200,8 @@
                 return { active, done, perSystem };
             }, [result, validated]);
 
+            const anoLockers = useMemo(() => { const m = new Map(); if (view) view.active.forEach((a) => m.set(a.locker, [...(m.get(a.locker) || []), a.id])); return m; }, [view]);
+            const anoRacks = useMemo(() => { const m = new Map(); if (result) result.rk.items.forEach((a) => { const v = (validated['rack:' + result.machine] || {})[a.code]; if (!(v && v.snap === rkSnap(a))) m.set(a.code, a.reason); }); return m; }, [result, validated]);
             const showingDone = filter === 'validated';
 
             const rows = useMemo(() => {
@@ -2119,7 +2299,7 @@
                                 </div>
                             </div>
                             <nav className="flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-medium">
-                                {[['analyse', 'Analyse', 'db'], ['move', 'Déplacement', 'swap']].map(([k, l, ic]) => (
+                                {[['analyse', 'Analyse', 'db'], ['plan', 'Plan racks', 'grid'], ['move', 'Déplacement', 'swap']].map(([k, l, ic]) => (
                                     <button key={k} onClick={() => setPage(k)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition ${page === k ? 'bg-white dark:bg-slate-900 shadow-sm text-indigo-600 dark:text-indigo-300' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'}`}><Icon n={ic} className="w-4 h-4" />{l}</button>
                                 ))}
                             </nav>
@@ -2170,6 +2350,7 @@
                             </div>
                         </section>
 
+                        {page === 'plan' && <RackMap plc={plcP} web={webP} notion={notionP} anoLockers={anoLockers} anoRacks={anoRacks} plan={moves[machineKey] || null} hasResult={!!result} />}
                         {page === 'move' && <MovePanel inv={moveInv} plan={moves[machineKey] || null} setPlan={setPlan} machineName={machineName} machineFile={machineFile} showToast={showToast} webPartial={webP.partial} ready={plcP.count > 0 && webP.count > 0} />}
                         {/* ---------- Résultats + Historique ---------- */}
                         {page === 'analyse' && <section className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-6 items-start">
