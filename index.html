@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sync-Lockers : Détection d'anomalies</title>
+    <link rel="icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%234f46e5'/><rect x='18' y='10' width='28' height='12' rx='3' fill='%23c7d2fe'/><rect x='18' y='26' width='28' height='12' rx='3' fill='%23c7d2fe'/><rect x='18' y='42' width='28' height='12' rx='3' fill='white'/></svg>">
 
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -599,6 +600,7 @@
             sun: 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z',
             moon: 'M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z',
             grid: 'M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v6H4zM14 15h6v6h-6z',
+            help: 'M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
             arrow: 'M14 5l7 7m0 0l-7 7m7-7H3',
             swap: 'M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4',
             copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z',
@@ -1732,6 +1734,8 @@
             const [showAno, setShowAno] = useState(true);
             const [showMove, setShowMove] = useState(true);
             const [msg, setMsg] = useState('');
+            const [selL, setSelL] = useState(null);
+            const [door, setDoor] = useState(null);
             useEffect(() => { if (floors.length && !floors.includes(floor)) setFloor(floors[0]); }, [floors]);
             useEffect(() => { if (sel) { const el = document.getElementById('rk-' + sel); if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } }, [sel]);
             const lockerAgg = (L) => {
@@ -1752,12 +1756,28 @@
                 return o;
             }, [racks, floors, anoRacks, anoLockers]);
             const maxC = useMemo(() => Math.max(0, ...Object.keys(racks).map((c) => { const pt = rackParts(c); return pt && pt.B === floor ? pt.C : 0; })), [racks, floor]);
+            const rackOfLocker = (L) => Object.keys(racks).find((c) => racks[c].locker === L) || null;
+            const goLocker = (L, sub) => {
+                if (!plc.info[L]) { setMsg(`Casier ${L} : inconnu du PLC`); return; }
+                const code = rackOfLocker(L);
+                setMsg(code ? '' : `Casier ${L} : hors rack (aucun bkRack ne le référence)`);
+                if (code) { setFloor(rackParts(code).B); setSel(code); } else setSel(null);
+                setSelL(L); setDoor(sub == null ? null : sub);
+            };
+            const goRack = (k) => { if (!racks[k]) { setMsg(`Rack ${k} : introuvable`); return; } setMsg(''); setFloor(rackParts(k).B); setSel(k); setSelL(racks[k].locker || null); setDoor(null); };
             const search = () => {
-                const t = q.trim().toUpperCase(); if (!t) return;
-                let code = null;
-                if (/^\d{1,3}$/.test(t)) { const L = +t; code = Object.keys(racks).find((c) => racks[c].locker === L) || null; if (!code) { setMsg(`Casier ${L} : introuvable dans un rack`); return; } }
-                else { const k = normalizeRack(t); if (racks[k]) code = k; else { setMsg(`Rack ${t} : introuvable`); return; } }
-                setMsg(''); setFloor(rackParts(code).B); setSel(code);
+                const t = q.trim().toUpperCase().replace(/\s+/g, ''); if (!t) return;
+                let m;
+                if ((m = /^R(.+)$/.exec(t))) return goRack(normalizeRack(m[1]));
+                if ((m = /^(\d{1,3})[-./](\d)$/.exec(t))) return goLocker(+m[1], +m[2]);
+                if (/^\d{4}$/.test(t)) {
+                    const idOk = !!plc.map[+t] || !!plc.info[Math.floor(+t / 10)], rk = normalizeRack(t);
+                    if (idOk && racks[rk]) { setMsg(`« ${t} » est ambigu : tapez R${t} pour le rack, ou ${Math.floor(+t / 10)}-${+t % 10} pour le casier`); return; }
+                    if (idOk) return goLocker(Math.floor(+t / 10), +t % 10);
+                    return goRack(rk);
+                }
+                if (/^\d{1,3}$/.test(t)) return goLocker(+t, null);
+                goRack(normalizeRack(t));
             };
             const zc = (r, pi) => (ZONE[r.area] || ZONE[pi && pi.area] || { n: '?', c: '#e2e8f0' });
             const stCls = { EP: 'bg-white text-slate-800', EL: 'bg-slate-300 text-slate-600', KO: 'bg-red-500 text-white', FP: 'bg-fuchsia-300 text-slate-900' };
@@ -1785,7 +1805,7 @@
                 const order = mirror ? cells.slice().reverse() : cells;
                 const tip = `Rack ${rackLabel(code)} · ${r.state}${L ? ` · casier ${L}` : ''}${agg ? ` · ${agg.pi.size} · ${agg.full}/${agg.n} plein(s)${agg.ko ? ` · ${agg.ko} KO` : ''}` : ''}`;
                 return (
-                    <button key={code} id={'rk-' + code} onClick={() => setSel(code)} title={tip} style={{ gridTemplateColumns: mirror ? 'minmax(0,2fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,1.5fr)' : 'minmax(0,1.5fr) minmax(0,.8fr) minmax(0,1fr) minmax(0,2fr)' }}
+                    <button key={code} id={'rk-' + code} onClick={() => { setSel(code); setSelL(L > 0 ? L : null); setDoor(null); }} title={tip} style={{ gridTemplateColumns: mirror ? 'minmax(0,2fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,1.5fr)' : 'minmax(0,1.5fr) minmax(0,.8fr) minmax(0,1fr) minmax(0,2fr)' }}
                         className={`grid h-8 text-[12px] overflow-hidden rounded-md border border-slate-900/70 dark:border-slate-500 transition ${sel === code ? 'ring-4 ring-indigo-500 z-10 scale-[1.02]' : 'hover:ring-2 hover:ring-indigo-300'} ${showAno && ano ? 'outline outline-[3px] outline-red-500 outline-offset-[-1px]' : ''}`}>
                         {order}
                     </button>
@@ -1794,7 +1814,7 @@
             const rows = [];
             for (let C = maxC; C >= 1; C--) for (let D = 3; D >= 1; D--) rows.push({ C, D });
             const selR = sel ? racks[sel] : null, selPt = sel ? rackParts(sel) : null;
-            const selAgg = selR && selR.locker > 0 ? lockerAgg(selR.locker) : null;
+            const selAgg = selL ? lockerAgg(selL) : null;
             const lg = (c, t) => <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"><span className="w-3.5 h-3.5 rounded-sm border border-slate-400/60" style={{ background: c }}></span>{t}</span>;
             if (!floors.length) return <div className={`${CARD} py-16 px-6 text-center text-sm text-slate-500`}>Chargez l'export AUTOMATE (PLC.csv avec bkRack) pour afficher le plan des racks.</div>;
             const st = stats[floor] || {};
@@ -1807,7 +1827,7 @@
                             </div>
                             <div className="flex items-center gap-2">
                                 <div className="relative"><Icon n="search" className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                                    <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') search(); }} placeholder="Casier 82 ou rack 11A3…" className={`${inputCls} pl-9 w-52`} /></div>
+                                    <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') search(); }} placeholder="82 · 0780 · 78-0 · R11A3" className={`${inputCls} pl-9 w-52`} /></div>
                                 <button onClick={search} className="px-3 py-2 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition">Localiser</button>
                                 {msg && <span className="text-xs text-red-500">{msg}</span>}
                             </div>
@@ -1848,52 +1868,118 @@
                     </div>
 
                     <aside className={`${CARD} p-4 xl:sticky xl:top-24 space-y-4 max-h-[85vh] overflow-y-auto thin-scroll`}>
-                        {!selR ? <p className="text-sm text-slate-400 py-10 text-center">Cliquez sur un rack pour voir le casier et ses subdivisions.</p> : (
+                        {!selR && !selAgg ? <p className="text-sm text-slate-400 py-10 text-center">Cliquez sur un rack ou cherchez un casier pour l'afficher (ex. 82, 0780, 78-0).</p> : (
                             <>
-                                <div>
-                                    <div className="flex items-center justify-between">
-                                        <h3 className="font-bold text-lg font-mono">[{selPt.A},{selPt.B},{selPt.C},{selPt.D}]</h3>
-                                        <button onClick={() => setSel(null)} className="p-1 rounded-md text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"><Icon n="x" className="w-4 h-4" /></button>
-                                    </div>
-                                    <p className="text-xs text-slate-500">Rack {rackLabel(sel)} · côté {selPt.A} · étage {selPt.B} · module {selPt.C} · position {selPt.D}</p>
-                                    <div className="mt-2 flex flex-wrap items-center gap-2"><RackStateBadge st={selR.state} />
-                                        <span className="text-xs px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700" style={{ background: zc(selR, selAgg && selAgg.pi).c, color: '#0f172a' }}>{zc(selR, selAgg && selAgg.pi).n} · {selR.area || (selAgg && selAgg.pi.area) || '?'}</span>
-                                        <span className="text-xs text-slate-500">Notion rack : <StateBadge sys="notion" state={notion.rack[sel] != null ? notion.rack[sel] : null} /></span></div>
-                                    <p className="mt-1 text-[11px] text-slate-400 font-mono">PosPick {selR.posPick} · PosDrop {selR.posDrop}</p>
-                                    {anoRacks.has(sel) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Rack à traiter : {anoRacks.get(sel)}</p>}
-                                </div>
                                 {selAgg ? (
                                     <div>
-                                        <div className="flex items-end justify-between border-t border-slate-200 dark:border-slate-800 pt-3">
-                                            <div><p className="text-[11px] uppercase tracking-wide text-slate-400 font-semibold">Casier</p><p className="text-4xl font-extrabold font-mono leading-none">{String(selR.locker).padStart(3, '0')}</p></div>
-                                            <div className="text-right text-xs text-slate-500"><p>Taille <b className="text-slate-700 dark:text-slate-200">{selAgg.pi.size || '?'}</b></p><p>{selAgg.full}/{selAgg.n} plein(s) · KO {selAgg.ko}</p></div>
+                                        <div className="flex gap-4 items-start">
+                                            <LockerDiagram L={selL} agg={selAgg} plc={plc} web={web} door={door} onDoor={setDoor} />
+                                            <div className="min-w-0 flex-1">
+                                                <p className="text-4xl font-extrabold font-mono leading-none text-[#0f2f57] dark:text-slate-100">{String(selL).padStart(3, '0')}{door != null ? door : ''}</p>
+                                                <p className="mt-1 text-xs text-slate-500">Casier {String(selL).padStart(3, '0')}{door != null ? ` · subdiv. ${door}` : ''}</p>
+                                                <p className="mt-2 text-base text-slate-500 dark:text-slate-400">{selR ? `Rack ${rackLabel(sel)}` : 'Hors rack'}</p>
+                                                <p className="mt-2 text-xs text-slate-500">Taille <b className="text-slate-700 dark:text-slate-200">{selAgg.pi.size || '?'}</b> · {selAgg.pi.columns || '?'} col. × {selAgg.pi.lines || '?'} lig.</p>
+                                                <p className="text-xs text-slate-500">{selAgg.full}/{selAgg.n} plein(s) · KO {selAgg.ko}</p>
+                                                <button onClick={() => setSelL(null)} className="mt-2 text-[11px] text-slate-400 hover:text-slate-600">Fermer</button>
+                                            </div>
                                         </div>
-                                        {anoLockers.has(selR.locker) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Anomalie(s) active(s) sur : {anoLockers.get(selR.locker).map((i) => '#' + String(i).padStart(4, '0')).join(', ')}</p>}
-                                        <div className="mt-3 space-y-2">
-                                            {Array.from({ length: selAgg.n }, (_, k) => selAgg.n - 1 - k).map((k) => {
-                                                const id = selR.locker * 10 + k, w = web.map[id], nn = notionStateOf(notion, id, sel);
-                                                const mvOut = plan && plan.items.find((it) => it.id === id), mvIn = plan && plan.items.find((it) => it.tgt && it.tgt.id === id);
-                                                return (
-                                                    <div key={k} className="rounded-xl border border-slate-200 dark:border-slate-800 p-2.5">
-                                                        <div className="flex items-center justify-between"><span className="font-mono font-bold text-sm">Subdiv. {k} <span className="text-[11px] font-normal text-slate-400">#{String(id).padStart(4, '0')}</span></span>
-                                                            <StateBadge sys="plc" state={plc.map[id] != null ? plc.map[id] : null} /></div>
-                                                        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500 items-center">
-                                                            <span className="flex items-center gap-1">WEB <StateBadge sys="web" state={w ? w.state : null} /></span>
-                                                            <span className="flex items-center gap-1">Notion <StateBadge sys="notion" state={nn.st} /></span>
-                                                        </div>
-                                                        {w && w.pickUpId && <p className="mt-1 text-[10px] font-mono text-slate-400">pickUpId {w.pickUpId}</p>}
-                                                        {showMove && mvOut && <p className="mt-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">Départ → {mvOut.tgt ? `casier ${String(Math.floor(mvOut.tgt.id / 10)).padStart(3, '0')} · subdiv. ${mvOut.tgt.id % 10} · rack ${mvOut.tgt.rack}` : 'aucune cible'}</p>}
-                                                        {showMove && mvIn && <p className="mt-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">Arrivée ← casier {String(Math.floor(mvIn.id / 10)).padStart(3, '0')} · subdiv. {mvIn.id % 10} · rack {mvIn.rack}</p>}
+                                        {anoLockers.has(selL) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Anomalie(s) active(s) sur : {anoLockers.get(selL).map((i) => '#' + String(i).padStart(4, '0')).join(', ')}</p>}
+                                        {door != null ? (() => {
+                                            const id = selL * 10 + door, w = web.map[id], nn = notionStateOf(notion, id, sel);
+                                            const mvOut = plan && plan.items.find((it) => it.id === id), mvIn = plan && plan.items.find((it) => it.tgt && it.tgt.id === id);
+                                            return (
+                                                <div className="mt-3 rounded-xl border-2 border-[#2d5f8b]/60 p-2.5">
+                                                    <div className="flex items-center justify-between"><span className="font-mono font-bold text-sm">Subdiv. {door} <span className="text-[11px] font-normal text-slate-400">#{String(id).padStart(4, '0')}</span></span>
+                                                        <StateBadge sys="plc" state={plc.map[id] != null ? plc.map[id] : null} /></div>
+                                                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500 items-center">
+                                                        <span className="flex items-center gap-1">WEB <StateBadge sys="web" state={w ? w.state : null} /></span>
+                                                        <span className="flex items-center gap-1">Notion <StateBadge sys="notion" state={nn.st} /></span>
                                                     </div>
-                                                );
-                                            })}
-                                        </div>
+                                                    {w && w.pickUpId && <p className="mt-1 text-[10px] font-mono text-slate-400">pickUpId {w.pickUpId}</p>}
+                                                    {showMove && mvOut && <p className="mt-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">Départ → {mvOut.tgt ? `casier ${String(Math.floor(mvOut.tgt.id / 10)).padStart(3, '0')} · subdiv. ${mvOut.tgt.id % 10} · rack ${mvOut.tgt.rack}` : 'aucune cible'}</p>}
+                                                    {showMove && mvIn && <p className="mt-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">Arrivée ← casier {String(Math.floor(mvIn.id / 10)).padStart(3, '0')} · subdiv. {mvIn.id % 10} · rack {mvIn.rack}</p>}
+                                                </div>
+                                            );
+                                        })() : <p className="mt-3 text-[11px] text-slate-400">Cliquez une porte pour voir ses états WEB / AUTOMATE / Notion.</p>}
                                     </div>
-                                ) : <p className="text-sm text-slate-500 border-t border-slate-200 dark:border-slate-800 pt-3">{selR.state === 'EL' ? 'Rack libre : aucun casier rangé.' : 'Aucun casier dans ce rack.'}</p>}
+                                ) : <p className="text-sm text-slate-500">{selR && selR.state === 'EL' ? 'Rack libre : aucun casier rangé.' : 'Aucun casier dans ce rack.'}</p>}
+                                {selR && (
+                                    <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
+                                        <div className="flex items-center justify-between">
+                                            <h3 className="font-bold font-mono">[{selPt.A},{selPt.B},{selPt.C},{selPt.D}]</h3>
+                                            <RackStateBadge st={selR.state} />
+                                        </div>
+                                        <p className="text-xs text-slate-500">Côté {selPt.A} · étage {selPt.B} · module {selPt.C} · position {selPt.D}</p>
+                                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                                            <span className="text-xs px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700" style={{ background: zc(selR, selAgg && selAgg.pi).c, color: '#0f172a' }}>{zc(selR, selAgg && selAgg.pi).n} · {selR.area || (selAgg && selAgg.pi.area) || '?'}</span>
+                                            <span className="text-xs text-slate-500">Notion rack : <StateBadge sys="notion" state={notion.rack[sel] != null ? notion.rack[sel] : null} /></span></div>
+                                        <p className="mt-1 text-[11px] text-slate-400 font-mono">PosPick {selR.posPick} · PosDrop {selR.posDrop}</p>
+                                        {anoRacks.has(sel) && <p className="mt-2 text-xs text-red-600 dark:text-red-400">Rack à traiter : {anoRacks.get(sel)}</p>}
+                                    </div>
+                                )}
                             </>
                         )}
                     </aside>
                 </div>
+            );
+        }
+
+        // ---- Schéma d'un casier LA-B : A colonnes × B lignes, ratio 2:3 (plus haut que large), subdiv. 0 en bas à gauche
+        function LockerDiagram({ L, agg, plc, web, door, onDoor, width = 132 }) {
+            const sz = /^L(\d+)-(\d+)$/i.exec(agg.pi.size || '');
+            let cols = agg.pi.columns || (sz ? +sz[1] : 1), lines = agg.pi.lines || (sz ? +sz[2] : agg.n);
+            if (cols * lines !== agg.n) { cols = 1; lines = agg.n || 1; }
+            const cls = (st, hl) => hl ? 'bg-[#2d5f8b] text-white border-[#2d5f8b] shadow-lg'
+                : st === 'cv' ? 'bg-emerald-100 border-emerald-300 text-slate-500 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                : st === 'b2' ? 'bg-sky-100 border-sky-400 text-sky-800 dark:bg-sky-500/20 dark:border-sky-500/50 dark:text-sky-200'
+                : st === 'ko' || st === 'dirty' ? 'bg-red-100 border-red-400 text-red-700 dark:bg-red-500/20 dark:text-red-200'
+                : 'bg-slate-100 border-dashed border-slate-300 text-slate-400';
+            const cells = [];
+            for (let r = 0; r < lines; r++) for (let c = 0; c < cols; c++) {
+                const k = (lines - 1 - r) * cols + c, id = L * 10 + k, st = plc.map[id], w = web.map[id];
+                const mism = w && st && (w.state === 'lock' || w.state === 'free') && ((w.state === 'lock') !== (st === 'b2')) && (st === 'b2' || st === 'cv');
+                cells.push(
+                    <button key={k} onClick={() => onDoor(door === k ? null : k)} title={`Subdiv. ${k} · AUTOMATE ${st || '?'} · WEB ${w ? w.state : 'absent'}`}
+                        className={`relative flex flex-col items-center justify-center rounded-lg border-2 font-bold transition ${cls(st, door === k)} ${door === k ? '' : 'hover:brightness-95'}`}>
+                        <span className={lines >= 4 ? 'text-sm' : 'text-2xl leading-none'}>{k}</span>
+                        {lines < 4 && <span className="text-[9px] font-semibold uppercase opacity-70">{st === 'cv' ? 'libre' : st === 'b2' ? 'plein' : st === 'ko' ? 'KO' : st || '—'}</span>}
+                        {mism && <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-amber-500" title="WEB et AUTOMATE ne sont pas d'accord sur l'occupation"></span>}
+                    </button>
+                );
+            }
+            return (
+                <div className="shrink-0">
+                    <div className="rounded-2xl bg-slate-200 dark:bg-slate-700 p-1.5 grid gap-1.5" style={{ width, aspectRatio: '2 / 3', gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${lines}, minmax(0, 1fr))` }}>
+                        {cells}
+                    </div>
+                    <p className="mt-1 text-center text-[10px] text-slate-400">{agg.pi.size || ''} · porte 0 en bas</p>
+                </div>
+            );
+        }
+
+        const HELP = [
+            ['Sources de données', ['Collez ou glissez les 3 exports : WEB (JSON back-end, script console outils/export-web.js), NOTION (CSV) et AUTOMATE (export SoMachine).', 'La liste « Machine » vient de Notion : « Notion · site » importe les casiers et racks du site choisi (relais Google Apps Script, réglages via la roue).', 'Tout reste dans le navigateur (localStorage) ; rien n\u2019est envoyé hors du relais Notion.']],
+            ['Analyse · Casiers', ['Croise WEB, NOTION et AUTOMATE par sous-casier (ID abcd : abc = casier, d = subdivision).', 'Anomalie = au moins un système critique (WEB dirty ; AUTOMATE dirty/ko ; Notion KO, DEAD, Sacrifice) sans que les trois soient alignés.', '« Valider » retire une ligne une fois corrigée (elle revient avec « Modifié » si l\u2019état change). Le crayon modifie l\u2019état Notion.']],
+            ['Analyse · Racks', ['Compare Notion et AUTOMATE (bkRack) : KO = critique. Le rack du WEB est ignoré.', 'Un casier rangé dans un rack FP (Fermeture Porte) est une anomalie. EP = plein, EL = libre.', 'Les codes sont normalisés : 11A3 = 11103.']],
+            ['Analyse · Écarts d\u2019occupation', ['Compare l\u2019occupation WEB (lock/free) et AUTOMATE (B2/CV). Les exports sont faits machine à l\u2019arrêt : aucun écart toléré.']],
+            ['Analyse · Inventaire', ['Toutes les sous-casiers et tous les racks existants, quel que soit l\u2019état. Filtre Tout/Casiers/Racks, recherche, export CSV.']],
+            ['Analyse · Incohérences', ['Audit de format et de cohérence des 3 sources (tailles, températures, portes manquantes, doublons, réciprocité bkRack/bkLocker, état de rack…).']],
+            ['Historique et rapports', ['Chaque analyse est datée. Un clic ouvre son rapport (à traiter / validées par section), exportable en PNG ou PDF avec la date d\u2019export. La corbeille supprime une analyse à la fois.']],
+            ['Plan racks', ['Synoptique des racks par étage (côté 1 à gauche, côté 2 en miroir), couleurs par température. Cliquez un rack : le casier s\u2019affiche en schéma LA-B (A colonnes × B lignes, porte 0 en bas à gauche) ; cliquez une porte pour ses états WEB/AUTOMATE/Notion.', 'Recherche : 82 (casier), 0780 ou 78-0 (casier + porte), R11A3 ou 11A3 (rack). Cases « Anomalies » et « Déplacement » pour afficher/masquer les marques (D = départ, A = arrivée).']],
+            ['Déplacement', ['Choisissez l\u2019étage de départ (2e chiffre du rack) et d\u2019arrivée. L\u2019outil liste les subdivisions pleines et propose une cible vide saine de même température (même type, sinon plus grand), avec le pickUpId initial.', 'Cochez « Déplacé » puis « pickUpId réattribué ». Cible modifiable à la main. Plan conservé, export CSV et fiche PNG par rack (source → cible).']]
+        ];
+        function HelpModal({ onClose }) {
+            return (
+                <Modal title="Fonctionnement de l'outil" onClose={onClose} wide>
+                    <div className="max-h-[68vh] overflow-y-auto thin-scroll pr-1 space-y-4">
+                        {HELP.map(([t, l]) => (
+                            <section key={t}>
+                                <h4 className="text-sm font-bold text-indigo-600 dark:text-indigo-300">{t}</h4>
+                                <ul className="mt-1 space-y-1 text-sm text-slate-600 dark:text-slate-300 list-disc pl-5">{l.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                            </section>
+                        ))}
+                    </div>
+                </Modal>
             );
         }
 
@@ -1982,6 +2068,7 @@
             const [cfg, setCfg] = useState(() => { try { return JSON.parse(store.get('sync_relay') || '{}') || {}; } catch (e) { return {}; } });
             const [notionStore, setNotionStore] = useState(() => { try { return JSON.parse(store.get('sync_notion_pages') || 'null'); } catch (e) { return null; } });
             const [settingsOpen, setSettingsOpen] = useState(false);
+            const [helpOpen, setHelpOpen] = useState(false);
             const [editRow, setEditRow] = useState(null);
             const [importing, setImporting] = useState(false);
             const [importOpen, setImportOpen] = useState(false);
@@ -2324,6 +2411,7 @@
                                     className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
                                     <Icon n="refresh" className={`w-4 h-4 ${importing ? 'animate-spin' : ''}`} /><span className="hidden md:inline">{(sites.find((x) => x.id === siteId) || {}).name ? 'Notion · ' + sites.find((x) => x.id === siteId).name : 'Importer Notion'}</span>
                                 </button>
+                                <button onClick={() => setHelpOpen(true)} title="Aide : fonctionnement de chaque onglet" className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="help" className="w-5 h-5" /></button>
                                 <button onClick={() => setSettingsOpen(true)} title="Réglages du relais Notion" className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><Icon n="cog" className="w-5 h-5" /></button>
                                 <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Changer de thème"
                                     className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
@@ -2560,6 +2648,7 @@
                     </main>
 
                     {reportTs && history.find((e) => e.ts === reportTs) && <ReportModal entry={history.find((e) => e.ts === reportTs)} machineFile={machineFile} onClose={() => setReportTs(null)} onDelete={deleteEntry} />}
+                    {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
                     {settingsOpen && <SettingsModal cfg={cfg} onClose={() => setSettingsOpen(false)} onSave={(c) => { setCfg(c); store.set('sync_relay', JSON.stringify(c)); setSettingsOpen(false); showToast('Réglages enregistrés'); }} />}
                     {importOpen && <ImportModal cfg={cfg} sites={sites} siteId={siteId} busy={importing} loadSites={loadSites} onImport={importNotion} onSettings={() => { setImportOpen(false); setSettingsOpen(true); }} onClose={() => setImportOpen(false)} />}
                     {editRow && <NotionEditModal row={editRow} pages={notionStore && notionStore.pages} valid={notionValid} onApply={applyNotion} onClose={() => setEditRow(null)} />}
